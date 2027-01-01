@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import EmptyState from './EmptyState.jsx';
+import { FolderIcon } from './Icons.jsx';
 
 /** 简易 toast */
 function useToast() {
@@ -50,9 +52,8 @@ function Modal({ title, onClose, children }) {
 function AddShareForm({ sys, onDone, onCancel }) {
   const [dirPath, setDirPath] = useState('');
   const [shareName, setShareName] = useState('');
-  const [account, setAccount] = useState('');
+  const [account, setAccount] = useState('shareuser');
   const [password, setPassword] = useState('');
-  const [unified] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
@@ -72,18 +73,15 @@ function AddShareForm({ sys, onDone, onCancel }) {
     setErr('');
     if (!dirPath) return setErr('请选择文件夹');
     if (!shareName) return setErr('请填写共享名');
-    if (unified && !password.trim()) return setErr('统一账号模式需要填写当前 Windows 登录密码');
+    if (!password.trim()) return setErr('请填写该 Windows 本地账号的密码（仅用于创建前校验，不会保存）');
     setBusy(true);
     try {
       await window.api.shares.add({
         dirPath,
         shareName,
         account: (account || 'shareuser').trim(),
-        password: password || undefined,
-        unified,
+        password,
       });
-      // 记住本次选择的模式，下次打开保持一致
-      window.api.shares.setSettings({ unified });
       onDone();
     } catch (e) {
       const msg = String(e.message || e);
@@ -112,32 +110,23 @@ function AddShareForm({ sys, onDone, onCancel }) {
         共享名
         <input value={shareName} onChange={(e) => setShareName(e.target.value)} placeholder="例如: 设计资料" />
       </label>
-      {unified ? (
-        <label>
-          账号（专用本地账号）
-          <input value={account || 'shareuser'} onChange={(e) => setAccount(e.target.value)} placeholder="shareuser" />
-        </label>
-      ) : (
-        <label>
-          账号
-          <input value={account} onChange={(e) => setAccount(e.target.value)} />
-        </label>
-      )}
+      <label>
+        SMB 本地账号（如 shareuser）
+        <input value={account} onChange={(e) => setAccount(e.target.value)} placeholder="shareuser" />
+      </label>
       <div className="grid2">
         <label>
-          密码
+          账号密码（仅校验，不保存）
           <input
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder={unified ? '当前 Windows 登录密码（必填）' : '留空自动生成'}
+            placeholder="填写该本地账号密码"
           />
         </label>
       </div>
       <p className="hint">
-        {unified
-          ? '请填写已存在的本地 Windows 用户名和密码。Microsoft 联机账号可能无法通过 SMB 网络认证。'
-          : '账号密码留空则自动生成。已存在的账号会直接复用并授权。'}
+        建议使用独立本地账号（如 shareuser）避免 Microsoft 联机账号无法通过 SMB 认证。密码仅在创建前校验一次，不会保存在 Windows 端；挂载密码由 Mac 端加密保存。
       </p>
       {err && <p className="error">{err}</p>}
       <div className="modal-foot">
@@ -157,17 +146,12 @@ export default function ShareManager({ sys }) {
   const [copyId, setCopyId] = useState(null);
   const [confirmTarget, setConfirmTarget] = useState(null);
   const [resetTarget, setResetTarget] = useState(null);
-  // 默认遮罩，点了眼睛后单独显示
-  const [revealedShares, setRevealedShares] = useState({});
   const [resetInput, setResetInput] = useState('');
-  // 统一账号模式：密码同步 / 存量迁移 / 重置引导
-  const [guideTarget, setGuideTarget] = useState(null);
-  const [syncTarget, setSyncTarget] = useState(false);
-  const [syncInput, setSyncInput] = useState('');
-  const [migrateTarget, setMigrateTarget] = useState(false);
-  const [migrateInput, setMigrateInput] = useState('');
+  const [resetResult, setResetResult] = useState(null);
   const { msg, show } = useToast();
-  const globalBusy = busyId === 'sync' || busyId === 'migrate';
+
+  const isLoginAccount = (account) =>
+    Boolean(sys.username && String(account || '').toLowerCase() === String(sys.username).toLowerCase());
 
   const refresh = useCallback(async () => {
     const list = await window.api.shares.list();
@@ -197,6 +181,10 @@ export default function ShareManager({ sys }) {
   };
 
   const resetPwd = (s) => {
+    if (isLoginAccount(s.account)) {
+      show('该共享使用当前 Windows 登录账号，请在 Windows 设置中修改登录密码', false);
+      return;
+    }
     setResetInput('');
     setResetTarget(s);
   };
@@ -207,7 +195,9 @@ export default function ShareManager({ sys }) {
     setBusyId(s.id);
     try {
       const updated = await window.api.shares.resetPassword({ id: s.id, password: resetInput });
-      setShares((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      const { newPassword, ...share } = updated;
+      setShares((prev) => prev.map((x) => (x.id === share.id ? share : x)));
+      setResetResult({ shareName: share.shareName, account: share.account, newPassword });
       show('密码已重置');
     } catch (e) {
       show(String(e.message || e), false);
@@ -217,56 +207,15 @@ export default function ShareManager({ sys }) {
     }
   };
 
-  // A2：把新登录密码同步到所有统一账号共享的记录
-  const doSync = async () => {
-    if (!syncInput.trim()) return show('请输入新的登录密码', false);
-    setBusyId('sync');
-    try {
-      const r = await window.api.shares.syncUnifiedPassword({ password: syncInput });
-      setShares(r.shares);
-      show(`已同步 ${r.updated} 个统一账号共享的密码`);
-      setSyncTarget(false);
-      setSyncInput('');
-    } catch (e) {
-      show(String(e.message || e), false);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  // A3：把存量非统一共享迁移到当前 Windows 登录账号
-  const doMigrate = async () => {
-    if (!migrateInput.trim()) return show('请输入当前 Windows 登录密码', false);
-    setBusyId('migrate');
-    try {
-      const r = await window.api.shares.migrateToUnified({ password: migrateInput });
-      setShares(r.shares);
-      const ok = r.results.filter((x) => x.status === 'ok').length;
-      const skipped = r.results.filter((x) => x.status === 'skip').length;
-      const errs = r.results.filter((x) => x.status === 'error');
-      let text = `迁移完成：成功 ${ok} 个`;
-      if (skipped) text += `，跳过已统一 ${skipped} 个`;
-      if (errs.length) text += `，${errs.length} 个失败`;
-      show(text, errs.length === 0);
-      if (errs.length) console.warn('[migrate] 部分失败:', errs);
-      setMigrateTarget(false);
-      setMigrateInput('');
-    } catch (e) {
-      show(String(e.message || e), false);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const copyConn = async (s) => {
-    // 与“导出清单”完全相同的数组 JSON 格式，Mac 端可直接粘贴导入。
+    // 脱敏 JSON 连接清单，Mac 端可直接导入，挂载密码由 Mac 端加密保存。
     const text = JSON.stringify([
-      { shareName: s.shareName, account: s.account, password: s.password },
+      { shareName: s.shareName, account: s.account },
     ], null, 2);
     const ok = await copyText(text);
     if (ok) {
       setCopyId(s.id);
-      show('JSON 连接清单已复制，可在 Mac 端直接导入');
+      show('连接清单已复制（不含密码），可在 Mac 端导入');
       setTimeout(() => setCopyId(null), 2000);
     } else {
       show('复制失败', false);
@@ -276,53 +225,41 @@ export default function ShareManager({ sys }) {
   const exportAll = async () => {
     if (!shares.length) return show('暂无共享', false);
     const text = JSON.stringify(
-      shares.map((s) => ({ shareName: s.shareName, account: s.account, password: s.password })),
+      shares.map((s) => ({ shareName: s.shareName, account: s.account })),
       null,
       2
     );
     const ok = await copyText(text);
-    if (ok) show('全部共享清单已复制为 JSON，可在 Mac 端一键导入');
+    if (ok) show('全部共享清单已复制（不含密码），可在 Mac 端导入');
     else show('复制失败', false);
   };
 
   return (
-    <div className="page app-page-surface">
-      <div className="page-head">
-        <div>
-          <h2>共享文件夹</h2>
-          <p className="sub">选择任意文件夹创建 SMB 共享，Mac 端聚合挂载访问</p>
-        </div>
+    <section className="app-page-surface smb-page">
+      <div className="sync-page-bar">
+        <p className="hint">选择任意文件夹创建 SMB 共享，Mac 端配对后即可拉取清单并加密保存密码。</p>
         <div className="head-actions">
-          {shares.some((x) => x.unified) && (
-            <button className="btn ghost" onClick={() => setSyncTarget(true)} disabled={globalBusy}>
-              同步统一账号密码
-            </button>
-          )}
-          {shares.some((x) => !x.unified) && (
-            <button className="btn ghost" onClick={() => setMigrateTarget(true)} disabled={globalBusy}>
-              迁移到统一账号
-            </button>
-          )}
           {shares.length > 0 && (
-            <button className="btn ghost" onClick={exportAll} disabled={globalBusy}>导出清单</button>
+            <button type="button" className="btn small ghost" onClick={exportAll}>导出清单</button>
           )}
-          <button className="btn primary" onClick={() => setShowAdd(true)} disabled={globalBusy}>＋ 新建共享</button>
+          <button type="button" className="btn small primary" disabled={!sys.isAdmin} title={!sys.isAdmin ? "需要管理员权限" : undefined} onClick={() => setShowAdd(true)}>＋ 新建共享</button>
         </div>
       </div>
 
       {shares.length === 0 ? (
-        <div className="empty">
-          <div className="empty-icon">📁</div>
-          <p>还没有共享</p>
-          <p className="sub">点击右上角「新建共享」，选择任意文件夹即可开始</p>
-        </div>
+        <EmptyState
+          icon="folder"
+          title="还没有共享"
+          hint={sys.isAdmin ? '点击「新建共享」，选择任意文件夹即可开始。' : '管理 SMB 共享需要管理员权限：请退出后以管理员身份重新运行 InnerBridge。'}
+          action={sys.isAdmin ? { label: '新建共享', onClick: () => setShowAdd(true) } : null}
+        />
       ) : (
         <div className="share-list">
           {shares.map((s) => (
             <div className="share-card" key={s.id}>
               <div className="card-top">
                 <div className="card-name">
-                  <span className="dir-icon">📂</span>
+                  <span className="dir-icon"><FolderIcon /></span>
                   <div>
                     <h3>{s.shareName}</h3>
                     <p className="path">{s.dirPath}</p>
@@ -334,15 +271,6 @@ export default function ShareManager({ sys }) {
                 <div className="creds-row">
                   <span className="k">账号</span>
                   <span className="v">{s.account}</span>
-                  <span className="k">密码</span>
-                  <span className="v mono">{revealedShares[s.id] ? s.password : '••••••••'}</span>
-                  <button
-                    className="icon-btn"
-                    title={revealedShares[s.id] ? '隐藏密码' : '显示密码'}
-                    onClick={() => setRevealedShares((r) => ({ ...r, [s.id]: !r[s.id] }))}
-                  >
-                    {revealedShares[s.id] ? '🙈' : '👁'}
-                  </button>
                 </div>
                 <div className="creds-row">
                   <span className="k">地址</span>
@@ -350,18 +278,18 @@ export default function ShareManager({ sys }) {
                 </div>
               </div>
               <div className="card-actions">
-                <button className="btn small" onClick={() => copyConn(s)} disabled={busyId === s.id || globalBusy}>
-                  {copyId === s.id ? '已复制 ✓' : '复制连接信息（含密码）'}
+                <button className="btn small" onClick={() => copyConn(s)} disabled={busyId === s.id}>
+                  {copyId === s.id ? '已复制 ✓' : '复制连接信息'}
                 </button>
                 <button
                   className="btn small"
-                  onClick={() => (s.unified ? setGuideTarget(s) : resetPwd(s))}
-                  disabled={busyId === s.id || globalBusy}
-                  title={s.unified ? '统一账号模式请通过 Windows 修改登录密码' : ''}
+                  onClick={() => resetPwd(s)}
+                  disabled={!sys.isAdmin || busyId === s.id}
+                  title={isLoginAccount(s.account) ? '当前 Windows 登录账号请在系统设置中修改密码' : '重置该共享账号的 Windows 密码'}
                 >
                   重置密码
                 </button>
-                <button className="btn small danger" onClick={() => remove(s)} disabled={busyId === s.id || globalBusy}>
+                <button className="btn small danger" onClick={() => remove(s)} disabled={!sys.isAdmin || busyId === s.id}>
                   {busyId === s.id ? '处理中…' : '删除共享'}
                 </button>
               </div>
@@ -390,7 +318,6 @@ export default function ShareManager({ sys }) {
           <p className="hint">
             只删除共享关系，不会删除文件夹和文件。
             {confirmTarget.autoAccount ? `（自动生成的账号 ${confirmTarget.account} 会一并删除）` : ''}
-            {confirmTarget.unified ? '（统一账号不会被删除）' : ''}
           </p>
           <div className="modal-foot">
             <button className="btn ghost" onClick={() => setConfirmTarget(null)}>取消</button>
@@ -403,9 +330,13 @@ export default function ShareManager({ sys }) {
 
       {resetTarget && (
         <Modal title="重置密码" onClose={() => setResetTarget(null)}>
+          <p className="hint">
+            将修改 Windows 本地账号 <b>{resetTarget.account}</b> 的密码；新密码仅在重置完成后显示一次，不会保存在本机。
+          </p>
           <label>
             新密码（留空自动生成）
             <input
+              type="password"
               value={resetInput}
               onChange={(e) => setResetInput(e.target.value)}
               placeholder="留空则自动生成"
@@ -420,70 +351,32 @@ export default function ShareManager({ sys }) {
         </Modal>
       )}
 
-      {guideTarget && (
-        <Modal title="统一账号模式 · 如何修改密码" onClose={() => setGuideTarget(null)}>
+      {resetResult && (
+        <Modal title="密码已重置（仅显示一次）" onClose={() => setResetResult(null)}>
           <p>
-            统一账号模式使用的是你当前的 Windows 登录账号（<b>{guideTarget.account}</b>），
-            不能在软件内直接重置——那会修改你的系统登录密码。
+            已更新本地账号 <b>{resetResult.account}</b> 的密码。本工具不会保存该密码，请复制后前往 Mac 端「聚合挂载 → 更新密码」。
           </p>
-          <ol className="guide-steps">
-            <li>在 Windows 中修改登录密码：设置 → 账户 → 登录选项 → 密码 → 更改。</li>
-            <li>修改完成后，点上方「同步统一账号密码」，把新密码更新到本工具记录（用于 Mac 端挂载与连接信息导出）。</li>
-          </ol>
-          <p className="hint">
-            提示：Windows 登录密码修改后，SMB 共享会自动使用新密码，无需重建共享；本工具仅保存一份副本供展示与导出。
-          </p>
-          <div className="modal-foot">
-            <button className="btn primary" onClick={() => setGuideTarget(null)}>知道了</button>
+          <div className="row" style={{ marginTop: 10 }}>
+            <code className="mono" style={{ flex: 1, padding: '8px 10px', background: 'var(--bg2)', borderRadius: 6 }}>
+              {resetResult.newPassword}
+            </code>
+            <button
+              className="btn small"
+              onClick={async () => {
+                const ok = await copyText(resetResult.newPassword);
+                show(ok ? '已复制新密码' : '复制失败', ok);
+              }}
+            >
+              复制
+            </button>
           </div>
-        </Modal>
-      )}
-
-      {syncTarget && (
-        <Modal title="同步统一账号密码" onClose={() => setSyncTarget(false)}>
-          <p>请输入你当前的 Windows 登录密码，将更新到所有「统一账号模式」共享的记录中（用于 Mac 挂载与连接信息导出）。</p>
-          <label>
-            新密码
-            <input
-              type="password"
-              value={syncInput}
-              onChange={(e) => setSyncInput(e.target.value)}
-              placeholder="当前 Windows 登录密码"
-            />
-          </label>
           <div className="modal-foot">
-            <button className="btn ghost" onClick={() => setSyncTarget(false)}>取消</button>
-            <button className="btn primary" onClick={doSync} disabled={busyId === 'sync'}>同步</button>
-          </div>
-        </Modal>
-      )}
-
-      {migrateTarget && (
-        <Modal title="迁移到统一账号" onClose={() => setMigrateTarget(false)}>
-          <p>
-            将把所有「非统一账号」共享转换为使用当前 Windows 登录账号（<b>{sys.username || '?'}</b>），
-            并删除其自动生成的专属账号、以登录账号重建共享。
-          </p>
-          <p className="hint warn-text">
-            此操作会重建共享并删除旧账号，建议在确认无他人正在使用旧账号时执行。
-          </p>
-          <label>
-            当前 Windows 登录密码
-            <input
-              type="password"
-              value={migrateInput}
-              onChange={(e) => setMigrateInput(e.target.value)}
-              placeholder="用于统一账号"
-            />
-          </label>
-          <div className="modal-foot">
-            <button className="btn ghost" onClick={() => setMigrateTarget(false)}>取消</button>
-            <button className="btn danger" onClick={doMigrate} disabled={busyId === 'migrate'}>开始迁移</button>
+            <button className="btn primary" onClick={() => setResetResult(null)}>我已记录</button>
           </div>
         </Modal>
       )}
 
       {msg && <div className={`toast ${msg.ok ? '' : 'err'}`}>{msg.text}</div>}
-    </div>
+    </section>
   );
 }

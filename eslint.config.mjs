@@ -56,6 +56,14 @@ export default [
     },
   },
   {
+    files: ['core/**/*.mjs'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'module',
+      globals: nodeGlobals,
+    },
+  },
+  {
     files: ['test/**/*.mjs'],
     languageOptions: {
       ecmaVersion: 2022,

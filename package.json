@@ -5,7 +5,7 @@
   "description": "Windows 与 macOS 局域网设备协作、共享挂载、同步、群聊和点对点传输工具",
   "main": "electron/main.js",
   "author": "brz",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "packageManager": "npm@11.17.0",
   "engines": {
     "node": ">=24.19.0 <25",
@@ -28,7 +28,8 @@
     "build:mac": "vite build && electron-builder --mac",
     "lint": "eslint . --ext .js,.jsx",
     "test": "node --test",
-    "check": "npm run lint && npm test && npm run build"
+    "check": "npm run lint && npm test && npm run build",
+    "verify:easytier": "node scripts/verify-easytier.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
@@ -62,6 +63,16 @@
       "package.json"
     ],
     "asar": true,
+    "asarUnpack": [
+      "electron/file-worker.js",
+      "electron/chat-folder.js",
+      "electron/sync-versions.js",
+      "electron/mcp-stdio.js",
+      "core/sync-engine.js",
+      "core/sync-path.js",
+      "core/transfer.js",
+      "node_modules/**/*"
+    ],
     "artifactName": "InnerBridge-${version}-${arch}.${ext}",
     "win": {
       "target": [
@@ -92,6 +103,7 @@
     }
   },
   "dependencies": {
-    "jszip": "^3.10.1"
+    "jszip": "^3.10.1",
+    "qrcode": "1.5.4"
   }
 }

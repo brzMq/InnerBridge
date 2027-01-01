@@ -12,6 +12,16 @@ const {
   isInternalPath, normalizeRelPath, parseTrashStamp, purgeStamps, scanTree, toIndex, trashDestination, trashStamp,
 } = engine;
 
+test('目标卷规则未知时，增量和全量计划均保护大小写与 Unicode 等价路径', () => {
+  for (const [before, after] of [['Report.txt', 'report.txt'], ['café.txt', 'cafe\u0301.txt']]) {
+    const current = new Map([[after, { size: 3, mtimeMs: 1 }]]);
+    const index = { [before]: { size: 2, mtimeMs: 0 } };
+    const expected = { toPush: [after], toTrash: [] };
+    assert.deepEqual(computePlan(current, index), expected);
+    assert.deepEqual(engine.fullSyncPlan(current, index, [{ path: before }]), expected);
+  }
+});
+
 function tmpTree(files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'innernet-sync-'));
   for (const [rel, content] of Object.entries(files)) {
@@ -53,8 +63,8 @@ test('scanTree 递归扫描并跳过内部目录', () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('scanTree 对不存在的目录返回空而不是抛错', () => {
-  assert.equal(scanTree(path.join(os.tmpdir(), 'innernet-no-such-dir-xyz')).size, 0);
+test('scanTree 对不存在的目录抛错，避免误判为全部删除', () => {
+  assert.throws(() => scanTree(path.join(os.tmpdir(), 'innernet-no-such-dir-xyz')), { code: 'ENOENT' });
 });
 
 test('computePlan 识别新增、修改与删除', () => {
@@ -247,4 +257,24 @@ test('carryFailures 失败文件保留旧快照，下一轮仍判为变更', () 
 test('carryFailures 空失败列表时索引等于扫描快照', () => {
   const current = new Map([['a.txt', { size: 1, mtimeMs: 1 }]]);
   assert.deepEqual(carryFailures(toIndex(current), {}, []), toIndex(current));
+});
+
+
+test('scanTree 遇到子目录无权限时中止，不返回部分扫描结果', (t) => {
+  const root = tmpTree({ 'ok.txt': 'ok', 'blocked/file.txt': 'keep' });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const original = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+    if (dir === path.join(root, 'blocked')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return original(dir, ...args);
+  });
+  assert.throws(() => scanTree(root), { code: 'EACCES' });
+});
+
+test('忽略规则 ** 支持零层和多层目录，不破坏单层通配与字面正则字符', () => {
+  const matcher = buildIgnoreMatcher('a/**/b.txt');
+  for (const rel of ['a/b.txt', 'a/one/b.txt', 'a/one/two/b.txt']) assert.equal(matcher(rel), true, rel);
+  assert.equal(buildIgnoreMatcher('/a/*/b.txt')('a/one/two/b.txt'), false);
+  assert.equal(buildIgnoreMatcher('a.b[1].txt')('a.b[1].txt'), true);
+  assert.equal(buildIgnoreMatcher('a.b[1].txt')('axb1.txt'), false);
 });

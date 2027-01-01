@@ -4,6 +4,7 @@ const path = require('path');
 
 const TRASH_DIR = '.innernet-trash';
 const INCOMING_DIR = '.innernet-incoming';
+const VERSIONS_DIR = '.innernet-versions';
 const DEFAULT_TRASH_RETENTION_DAYS = 7;
 const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
 
@@ -17,8 +18,8 @@ function normalizeRelPath(rel) {
 
 /** 回收区与暂存目录不参与同步，否则会自己同步自己 */
 function isInternalPath(rel) {
-  const p = normalizeRelPath(rel);
-  return p === TRASH_DIR || p.startsWith(`${TRASH_DIR}/`) || p === INCOMING_DIR || p.startsWith(`${INCOMING_DIR}/`);
+  const p = normalizeRelPath(rel).toLowerCase();
+  return p === VERSIONS_DIR || p.startsWith(`${VERSIONS_DIR}/`) || p === TRASH_DIR || p.startsWith(`${TRASH_DIR}/`) || p === INCOMING_DIR || p.startsWith(`${INCOMING_DIR}/`);
 }
 
 /**
@@ -28,12 +29,8 @@ function isInternalPath(rel) {
 function scanTree(root, { ignore = isInternalPath } = {}) {
   const out = new Map();
   const walk = (absDir, relDir) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      return; // 目录不存在或无权限：当作空
-    }
+    // 不完整的扫描不能参与删除判定；任何读取失败都让整轮同步中止。
+    const entries = fs.readdirSync(absDir, { withFileTypes: true });
     for (const entry of entries) {
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       if (ignore(rel, entry.isDirectory())) continue;
@@ -43,20 +40,21 @@ function scanTree(root, { ignore = isInternalPath } = {}) {
         continue;
       }
       if (!entry.isFile()) continue; // 符号链接、socket 等跳过
-      try {
-        const stat = fs.statSync(abs);
-        out.set(rel, { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) });
-      } catch {
-        /* 打不开的文件跳过，不让它拖垮整轮同步 */
-      }
+      const stat = fs.statSync(abs);
+      out.set(rel, { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) });
     }
   };
   walk(root, '');
   return out;
 }
 
-/** 与上次索引比对，得出本轮要推送和要移入回收区的相对路径 */
-function computePlan(current, index = {}, ignore = () => false) {
+function portableKey(rel) {
+  return normalizeRelPath(rel).normalize('NFC').toUpperCase().normalize('NFC');
+}
+
+/** 未取得目标卷的判断时，保守地保留可能是同一文件的旧路径。 */
+function computePlan(current, index = {}, ignore = () => false, aliasesChecked = false) {
+  const protectedNames = aliasesChecked ? null : new Set([...current.keys()].map(portableKey));
   const toPush = [];
   const toTrash = [];
   for (const [rel, meta] of current) {
@@ -66,9 +64,27 @@ function computePlan(current, index = {}, ignore = () => false) {
   for (const rel of Object.keys(index)) {
     // 被忽略的文件即便主端已删，也不触发从端回收
     if (ignore(rel, false)) continue;
-    if (!current.has(rel)) toTrash.push(rel);
+    if (!current.has(rel) && !protectedNames?.has(portableKey(rel))) toTrash.push(rel);
   }
   return { toPush: toPush.sort(), toTrash: toTrash.sort() };
+}
+
+/** 与从端清单比较；预览和执行共用，防止展示与执行采用不同规则。 */
+function fullSyncPlan(current, index, remoteFiles, ignore = () => false, aliasesChecked = false) {
+  const plan = computePlan(current, index, ignore, aliasesChecked);
+  const remote = new Map(remoteFiles.map((file) => [normalizeRelPath(file.path), file]));
+  const push = new Set(plan.toPush);
+  const trash = new Set(plan.toTrash);
+  for (const [rel, meta] of current) {
+    const peer = remote.get(rel);
+    const delta = peer ? Math.abs(Number(peer.mtimeMs) - meta.mtimeMs) : Infinity;
+    if (!peer || Number(peer.size) !== meta.size || !Number.isFinite(delta) || delta > 2000) push.add(rel);
+  }
+  const protectedNames = aliasesChecked ? null : new Set([...current.keys()].map(portableKey));
+  for (const rel of extrasOnSlave(current, [...remote.keys()], ignore)) {
+    if (!protectedNames?.has(portableKey(rel))) trash.add(rel);
+  }
+  return { toPush: [...push].sort(), toTrash: [...trash].sort() };
 }
 
 /**
@@ -101,10 +117,14 @@ function buildIgnoreMatcher(rulesText = '') {
     const body = isDirOnly ? rule.slice(0, -1) : rule;
     const anchored = body.startsWith('/');
     const pattern = (anchored ? body.slice(1) : body)
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&') // 转义正则元字符（保留 * ?）
-      .replace(/\*\*/g, '.*') // 跨层通配
-      .replace(/\*/g, '[^/]*') // 单层通配
-      .replace(/\?/g, '[^/]');
+      .split(/(\*\*\/|\*\*|\*|\?)/)
+      .map((part) => {
+        if (part === '**/') return '(?:.*/)?';
+        if (part === '**') return '.*';
+        if (part === '*') return '[^/]*';
+        if (part === '?') return '[^/]';
+        return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      }).join('');
     const re = anchored
       ? new RegExp(`^${pattern}(?:$|/)`)
       : new RegExp(`(?:^|/)${pattern}(?:$|/)`);
@@ -193,7 +213,9 @@ function backoffMs(attempt, base = 1000, max = 30000) {
 }
 
 module.exports = {
+  portableKey,
   TRASH_DIR,
+  VERSIONS_DIR,
   INCOMING_DIR,
   DEFAULT_TRASH_RETENTION_DAYS,
   DEFAULT_CHUNK_SIZE,
@@ -201,6 +223,7 @@ module.exports = {
   chunkPlan,
   carryFailures,
   computePlan,
+  fullSyncPlan,
   buildIgnoreMatcher,
   extrasOnSlave,
   isInternalPath,

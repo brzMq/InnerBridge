@@ -102,8 +102,8 @@ before(async () => {
   });
   taskId = task.id;
   // 真实从端按 pairKey 匹配；测试里注册 pairKey 与 taskId 两个键
-  slaveTasks.set(task.pairKey, { name: 'e2e', localRoot: slaveRoot, trashRetentionDays: 7 });
-  slaveTasks.set(taskId, { name: 'e2e', localRoot: slaveRoot, trashRetentionDays: 7 });
+  slaveTasks.set(task.pairKey, { name: 'e2e', localRoot: slaveRoot, trashRetentionDays: 7, peerDeviceId: MASTER });
+  slaveTasks.set(taskId, { name: 'e2e', localRoot: slaveRoot, trashRetentionDays: 7, peerDeviceId: MASTER });
 });
 
 after(async () => {
@@ -149,6 +149,19 @@ test('主端新增文件 → 从端落盘且内容一致', async () => {
 
   assert.equal(fs.readFileSync(path.join(slaveRoot, 'a.txt'), 'utf8'), 'hello sync');
   assert.equal(fs.readFileSync(path.join(slaveRoot, 'sub/b.txt'), 'utf8'), 'nested content');
+});
+
+test('主端目录丢失时中止同步，保留从端文件和旧索引', async () => {
+  await ensureStarted();
+  const before = fs.readFileSync(path.join(tempDir, 'sync-index', `${taskId}.json`), 'utf8');
+  const moved = `${masterRoot}-offline`;
+  fs.renameSync(masterRoot, moved);
+  try {
+    const result = await masterService.runNow(taskId);
+    assert.equal(result.ok, false);
+    assert.equal(fs.readFileSync(path.join(slaveRoot, 'a.txt'), 'utf8'), 'hello sync');
+    assert.equal(fs.readFileSync(path.join(tempDir, 'sync-index', `${taskId}.json`), 'utf8'), before);
+  } finally { fs.renameSync(moved, masterRoot); }
 });
 
 test('主端确认从端任务有效后持久化关联状态并拒绝重复邀请', async () => {
@@ -358,7 +371,7 @@ test('多任务并存：同一主端可挂多条任务，各自目录与索引�
     maxAttempts: 2,
   });
   // 真实场景：两端各自配置对应任务——从端按 pairKey 注册 task2
-  slaveTasks.set(task2.pairKey, { name: '第二条(从端)', localRoot: slaveRoot, trashRetentionDays: 7 });
+  slaveTasks.set(task2.pairKey, { name: '第二条(从端)', localRoot: slaveRoot, trashRetentionDays: 7, peerDeviceId: MASTER });
   await masterService.startTask(task2.id);
   await sleep(300);
 

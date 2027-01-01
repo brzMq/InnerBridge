@@ -154,3 +154,11 @@ test('请求体非法时返回 400 而不是崩溃', async () => {
   });
   assert.equal(response.status, 400);
 });
+
+
+test('共享清单挑战只能使用一次', async () => {
+  const challenge = await postJson(wired.url, '/api/shares/challenge', { requesterId: MAC_DEVICE_ID });
+  const payload = { requesterId: MAC_DEVICE_ID, signed: signChallenge(challenge.body, macKeys.privateKey) };
+  assert.equal((await postJson(wired.url, '/api/shares/manifest', payload)).status, 200);
+  assert.equal((await postJson(wired.url, '/api/shares/manifest', payload)).status, 403);
+});

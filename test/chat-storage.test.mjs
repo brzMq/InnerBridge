@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import storageModule from '../electron/chat-storage.js';
 
-const { clearChatStorage, storageStats } = storageModule;
+const { clearChatStorage, clearChatStorageAsync, storageStats, storageStatsAsync } = storageModule;
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inner-net-storage-'));
@@ -46,6 +46,26 @@ test('全部清空会同步清空内存消息、历史和附件缓存', () => {
     assert.equal(fs.readFileSync(data.messagesFile, 'utf-8'), '');
     assert.equal(result.stats.totalBytes, 0);
     assert.equal(result.removedFiles, 3);
+  } finally {
+    fs.rmSync(data.root, { recursive: true, force: true });
+  }
+});
+
+test('异步缓存统计与清理与同步接口行为一致', async () => {
+  const data = fixture();
+  try {
+    const before = await storageStatsAsync(data);
+    assert.equal(before.messageCount, 1);
+    assert.equal(before.imageCount, 2);
+    assert.equal(before.fileCount, 1);
+    const orphanResult = await clearChatStorageAsync({ ...data, scope: 'orphaned' });
+    assert.equal(orphanResult.removedFiles, 1);
+    assert.equal(fs.existsSync(path.join(data.imagesDir, 'keep.png')), true);
+    assert.equal(fs.existsSync(path.join(data.filesDir, 'keep.zip')), true);
+    const allResult = await clearChatStorageAsync({ ...data, scope: 'all' });
+    assert.equal(data.messages.length, 0);
+    assert.equal(allResult.stats.totalBytes, 0);
+    assert.equal(allResult.removedFiles, 2);
   } finally {
     fs.rmSync(data.root, { recursive: true, force: true });
   }

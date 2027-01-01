@@ -31,11 +31,13 @@ function resolveReply(reply, messages) {
 
 function selectMessages(messages, query = {}) {
   const since = Math.max(0, Number.parseInt(query.since || '0', 10) || 0);
+  const before = Number.parseInt(query.before, 10);
+  const upper = Number.isSafeInteger(before) && before > 0 ? before : Infinity;
   const requested = Number.parseInt(query.limit || String(MAX_HISTORY_LIMIT), 10);
   const limit = Math.min(MAX_HISTORY_LIMIT, Math.max(1, Number.isFinite(requested) ? requested : MAX_HISTORY_LIMIT));
   const keyword = String(query.q || '').trim().toLocaleLowerCase().slice(0, 100);
   const filtered = (Array.isArray(messages) ? messages : []).filter((m) => {
-    if (!m || m.id <= since) return false;
+    if (!m || m.id <= since || m.id >= upper) return false;
     if (!keyword) return true;
     const haystack = [m.nick, m.text, m.file && m.file.name, m.reply && m.reply.text]
       .filter(Boolean)

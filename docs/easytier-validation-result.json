@@ -1,0 +1,44 @@
+{
+  "platform": "darwin/arm64",
+  "mode": "loopback/no-tun",
+  "checks": {
+    "structuredStatus": true,
+    "routes": {
+      "direct": "p2p",
+      "relay": "relay(2)"
+    },
+    "directTransfer": {
+      "transferId": "transfer_a10a9fe0eee3e3a02eb8d63c",
+      "bytes": 1048593,
+      "chunks": 5,
+      "sha256Matched": true
+    },
+    "relayTransfer": {
+      "transferId": "transfer_3e65f7b7ccbb7f4daf4d969e",
+      "bytes": 1048593,
+      "chunks": 5,
+      "sha256Matched": true
+    },
+    "applicationRejectsInvalidToken": true,
+    "udpAnnouncementViaForward": true,
+    "wrongSecretExcluded": true,
+    "disconnectedRequestFails": true,
+    "reconnectedTransfer": {
+      "transferId": "transfer_5430335af049e3a5403546d4",
+      "bytes": 1048593,
+      "chunks": 5,
+      "sha256Matched": true
+    }
+  },
+  "version": "easytier-core 2.6.4-8428a89d",
+  "cliVersion": "easytier-cli 2.6.4-8428a89d",
+  "ok": true,
+  "artifact": {
+    "release": "v2.6.4",
+    "url": "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-macos-aarch64-v2.6.4.zip",
+    "bytes": 30174017,
+    "sha256": "4be1882d1aa36d31c1d6ba0596f2cf8a097e371f8da124212324b2e0f8df7e4b",
+    "verifiedAgainst": "https://api.github.com/repos/EasyTier/EasyTier/releases/tags/v2.6.4"
+  },
+  "date": "2026-11-30"
+}

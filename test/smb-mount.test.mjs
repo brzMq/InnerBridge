@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import mountHelpers from '../electron/smb-mount.js';
+import macMountServiceModule from '../electron/mac-mount-service.js';
+
+const { createMacMountService } = macMountServiceModule;
 
 const {
   buildAutoMountScript,
   buildAutofsMap,
   buildLaunchAgentPlist,
+  buildSmbDomainUrl,
   buildSmbUrl,
   escapeAutofsKey,
   isMountPointMounted,
@@ -71,4 +75,71 @@ test('LaunchAgent 每 30 秒运行且路径 XML 转义', () => {
   });
   assert.match(plist, /<integer>30<\/integer>/);
   assert.match(plist, /\/A&amp;B\/run\.sh/);
+});
+
+test('buildSmbDomainUrl 仅对 DOMAIN\\user 账号生成分号分隔格式', () => {
+  assert.equal(
+    buildSmbDomainUrl(sample),
+    '//BRZ;brz:p%40%20ss%3A%24word@192.168.5.50/AI%20Agent%20%E4%B8%AD%E6%96%87'
+  );
+  assert.equal(buildSmbDomainUrl({ ...sample, account: 'shareuser' }), null);
+});
+
+test('mountOne 在错误 68 时自动使用 forcenewsession 和 domain;user 重试，失败时不泄露密码', () => {
+  const calls = [];
+  const svc1 = createMacMountService({
+    IS_MAC: true,
+    DATA_DIR: '/tmp',
+    loadMounts: () => [],
+    runCmd: (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === '/sbin/mount' && args.length === 0) return '';
+      if (cmd === '/usr/bin/nc' || cmd === 'mkdir') return '';
+      if (cmd === '/sbin/mount' && !args.includes('forcenewsession')) {
+        throw new Error('mount_smbfs: server connection failed: Authentication error mount: /Users/mac/Shared/RR failed with 68');
+      }
+      return '';
+    },
+  });
+  assert.deepEqual(
+    svc1.mountOne({ host: '192.168.5.50', account: 'shareuser', password: 'secret!', shareName: 'RR', mountPoint: '/Users/mac/Shared/RR' }, '/Users/mac'),
+    { mountPoint: '/Users/mac/Shared/RR', alreadyMounted: false }
+  );
+  assert.ok(calls.some(([cmd, args]) => cmd === '/sbin/mount' && args.includes('forcenewsession')));
+
+  const domainCalls = [];
+  const svc2 = createMacMountService({
+    IS_MAC: true,
+    DATA_DIR: '/tmp',
+    loadMounts: () => [],
+    runCmd: (cmd, args) => {
+      domainCalls.push([cmd, args]);
+      if (cmd === '/sbin/mount' && args.length === 0) return '';
+      if (cmd === '/usr/bin/nc' || cmd === 'mkdir') return '';
+      if (cmd === '/sbin/mount' && !args.some((arg) => arg.includes('WINHOST;shareuser'))) {
+        throw new Error('mount_smbfs: server connection failed: Authentication error failed with 68');
+      }
+      return '';
+    },
+  });
+  assert.equal(
+    svc2.mountOne({ host: '192.168.5.50', account: 'WINHOST\\shareuser', password: 'secret!', shareName: 'RR', mountPoint: '/Users/mac/Shared/RR' }, '/Users/mac').alreadyMounted,
+    false
+  );
+  assert.ok(domainCalls.some(([cmd, args]) => cmd === '/sbin/mount' && args.some((arg) => arg.includes('WINHOST;shareuser'))));
+
+  const svc3 = createMacMountService({
+    IS_MAC: true,
+    DATA_DIR: '/tmp',
+    loadMounts: () => [],
+    runCmd: (cmd, args) => {
+      if (cmd === '/sbin/mount' && args.length === 0) return '';
+      if (cmd === '/usr/bin/nc' || cmd === 'mkdir') return '';
+      throw new Error('mount_smbfs: secret! Authentication error failed with 68');
+    },
+  });
+  assert.throws(
+    () => svc3.mountOne({ host: '192.168.5.50', account: 'shareuser', password: 'secret!', shareName: 'RR', mountPoint: '/Users/mac/Shared/RR' }, '/Users/mac'),
+    (error) => /拒绝了账号「shareuser」的 SMB 认证（错误 68）/.test(error.message) && !error.message.includes('secret!')
+  );
 });

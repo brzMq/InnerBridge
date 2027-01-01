@@ -39,6 +39,16 @@ function buildSmbUrl(mount) {
   return `//${encodeSmbComponent(m.account)}:${encodeSmbComponent(m.password)}@${m.host}/${encodeSmbComponent(m.shareName)}`;
 }
 
+/** Build a `domain;user` SMB URL required by macOS mount_smbfs for some DOMAIN\\user accounts. */
+function buildSmbDomainUrl(mount) {
+  const m = validateMount(mount);
+  const slashIndex = m.account.indexOf('\\');
+  if (slashIndex <= 0 || slashIndex >= m.account.length - 1) return null;
+  const domain = m.account.slice(0, slashIndex);
+  const user = m.account.slice(slashIndex + 1);
+  return `//${encodeSmbComponent(domain)};${encodeSmbComponent(user)}:${encodeSmbComponent(m.password)}@${m.host}/${encodeSmbComponent(m.shareName)}`;
+}
+
 /** Escape a direct-map key. Spaces must not split an autofs map entry. */
 function escapeAutofsKey(value) {
   return String(value)
@@ -132,6 +142,7 @@ module.exports = {
   buildAutoMountScript,
   buildAutofsMap,
   buildLaunchAgentPlist,
+  buildSmbDomainUrl,
   buildSmbUrl,
   encodeSmbComponent,
   escapeAutofsKey,

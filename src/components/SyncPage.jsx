@@ -1,10 +1,11 @@
 /* global setInterval, clearInterval */
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { formatIpcError, ignoreRuleForFile, mergeIgnoreRules, parentDirOf } from '../lib/sync-ignore.js';
 
-function Modal({ title, onClose, children }) {
+function Modal({ title, onClose, className = '', children }) {
   return (
     <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className={`modal ${className}`.trim()} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h3>{title}</h3>
           <button className="icon-btn" onClick={onClose}>✕</button>
@@ -19,9 +20,12 @@ const ROLE_LABEL = { master: '主端', slave: '从端' };
 
 function TaskStatusBadge({ task }) {
   const s = task.status || {};
+  if (s.verification) return <span className="badge ok">内容校验 {s.verification.done} / {s.verification.total}</span>;
+  if (s.initializing) return <span className="badge ok">首次同步中{s.currentFile && `：${s.currentFile}`}</span>;
   if (!s.started && !s.running) {
     return <span className="badge warn-text">已停止</span>;
   }
+  if (s.review && !s.running) return <span className="badge warn-text">批量变更待确认</span>;
   if (s.peerStopped) return <span className="badge warn-text">对端已停止</span>;
   if (s.running) return (
     <span className="badge ok">同步中{s.currentFile ? `：${s.currentFile}` : ''}</span>
@@ -46,9 +50,12 @@ function TaskForm({ task, peers, onDone, onError }) {
     localRoot: task?.localRoot || '',
     pairKey: task?.pairKey || '',
     peerDeviceId: task?.peerDeviceId || '',
+    peerDeviceName: task?.peerDeviceName || '',
     peerAddress: task?.peerAddress || '',
     peerPort: task?.peerPort || 7892,
     trashRetentionDays: task?.trashRetentionDays ?? 7,
+    syncMode: task?.syncMode || 'smart',
+    batchReviewLimit: task?.batchReviewLimit ?? 20,
     ignore: task?.ignore || '',
     cleanupIgnoredOnSlave: Boolean(task?.cleanupIgnoredOnSlave),
   });
@@ -65,6 +72,7 @@ function TaskForm({ task, peers, onDone, onError }) {
   const pickPeerDevice = (deviceId) => {
     const d = peers.find((x) => x.deviceId === deviceId);
     set('peerDeviceId', deviceId);
+    set('peerDeviceName', d?.deviceName || '');
     if (d?.network?.preferredAddress) set('peerAddress', d.network.preferredAddress);
   };
 
@@ -81,10 +89,8 @@ function TaskForm({ task, peers, onDone, onError }) {
       .filter(([, on]) => on)
       .map(([name]) => `${name}${entries.find((e) => e.name === name)?.isDir ? '/' : ''}`);
     if (!rules.length) { setPickOpen(false); return; }
-    const existing = form.ignore.split('\n').map((s) => s.trim()).filter(Boolean);
-    const merged = [...existing];
-    for (const r of rules) if (!merged.includes(r)) merged.push(r);
-    set('ignore', merged.join('\n'));
+    const merged = mergeIgnoreRules(form.ignore, rules);
+    set('ignore', merged.text);
     setPickOpen(false);
   };
 
@@ -92,13 +98,14 @@ function TaskForm({ task, peers, onDone, onError }) {
     if (!form.name.trim()) return onError('请填写任务名称');
     if (!form.localRoot) return onError('请选择本端目录');
     if (form.role === 'slave' && !form.pairKey.trim()) return onError('从端任务需要填写主端显示的「配对码」，用于两端关联同一条同步');
+    if (form.role === 'master' && (!Number.isSafeInteger(form.batchReviewLimit) || form.batchReviewLimit < 0 || form.batchReviewLimit > 10000)) return onError('批量确认阈值须为 0–10000 的整数');
     if (!form.peerDeviceId || !form.peerAddress) return onError('请选择从端设备并确认地址');
     try {
       if (editing) {
         await window.api.sync.updateTask(task.id, form);
         onDone('任务已更新');
       } else {
-        const created = await window.api.sync.addTask(form);
+        const created = await window.api.sync.addTask(form, task?.invitationId);
         const invite = created?.invitation;
         onDone(form.role === 'master' && invite
           ? invite.delivered
@@ -107,7 +114,7 @@ function TaskForm({ task, peers, onDone, onError }) {
           : '任务已创建，点击「启动」开始同步');
       }
     } catch (e) {
-      onError(String(e.message || e));
+      onError(formatIpcError(e));
     }
   };
 
@@ -164,7 +171,7 @@ function TaskForm({ task, peers, onDone, onError }) {
 
       <span className="k">{form.role === 'master' ? '从端设备' : '主端设备'}</span>
       <div>
-        <select className="text-input" style={{ width: 260 }} value={form.peerDeviceId} disabled={invited} onChange={(e) => pickPeerDevice(e.target.value)}>
+        <select className="text-input" style={{ width: '100%' }} value={form.peerDeviceId} disabled={invited} onChange={(e) => pickPeerDevice(e.target.value)}>
           <option value="">选择已配对设备…</option>
           {form.peerDeviceId && !peers.some((d) => d.deviceId === form.peerDeviceId) && (
             <option value={form.peerDeviceId}>{task?.peerDeviceName || form.peerDeviceId}</option>
@@ -179,12 +186,12 @@ function TaskForm({ task, peers, onDone, onError }) {
       </div>
 
       <span className="k">{form.role === 'master' ? '从端地址' : '主端地址'}</span>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <input className="text-input" style={{ width: 180 }} value={form.peerAddress}
+      <div className="task-field-row">
+        <input className="text-input" style={{ flex: '1 1 180px' }} value={form.peerAddress}
           readOnly={invited}
           onChange={(e) => set('peerAddress', e.target.value.trim())} placeholder="如 192.168.5.50" />
-        <span className="k" style={{ textAlign: 'left' }}>端口</span>
-        <input className="text-input" type="number" style={{ width: 80 }} value={form.peerPort}
+        <span className="k">端口</span>
+        <input className="text-input" type="number" style={{ width: 88, flex: '0 0 88px' }} value={form.peerPort}
           readOnly={invited}
           onChange={(e) => set('peerPort', Number(e.target.value))} />
       </div>
@@ -192,18 +199,35 @@ function TaskForm({ task, peers, onDone, onError }) {
       {form.role === 'master' && (
         <>
           <span className="k">回收保留</span>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <input className="text-input" type="number" style={{ width: 80 }} value={form.trashRetentionDays}
+          <div className="task-field-row">
+            <input className="text-input" type="number" style={{ width: 88, flex: '0 0 88px' }} value={form.trashRetentionDays}
               onChange={(e) => set('trashRetentionDays', Number(e.target.value))} />
-            <span className="hint">天；主端删除的文件在从端先入回收区，超期自动清理</span>
+            <span className="hint" style={{ flex: '1 1 200px' }}>天；主端删除的文件在从端先入回收区，超期自动清理</span>
+          </div>
+
+          <span className="k">同步模式</span>
+          <div className="task-field-col">
+            <select className="text-input" aria-label="同步模式" value={form.syncMode} onChange={e => set('syncMode', e.target.value)}>
+              <option value="fast">快速 · 比较大小和修改时间</option>
+              <option value="smart">智能 · 定期校验内容（默认）</option>
+              <option value="strict">严格 · 每轮校验内容</option>
+            </select>
+            <span className="hint">{form.syncMode === 'fast' ? '可能遗漏大小和时间都未变的内容修改。' : form.syncMode === 'smart' ? '启动、手动同步及自动运行每满一小时校验 SHA-256。' : '每轮读取两端文件，大目录耗时较长。'}</span>
+          </div>
+
+          <span className="k">批量确认阈值</span>
+          <div className="task-field-row">
+            <input className="text-input" aria-label="批量确认阈值" type="number" min="0" max="10000" style={{ width: 92, flex: '0 0 92px' }}
+              value={form.batchReviewLimit} onChange={(e) => set('batchReviewLimit', e.target.value === '' ? '' : Number(e.target.value))} />
+            <span className="hint" style={{ flex: '1 1 200px' }}>每轮覆盖和回收合计达到该数即暂停待确认。0 为关闭。</span>
           </div>
 
           <span className="k">忽略规则</span>
           <div>
-            <div style={{ display: 'flex', gap: 8, marginBottom: 6 }}>
+            <div className="task-field-row" style={{ marginBottom: 6 }}>
               <button className="btn small ghost" onClick={openIgnorePicker} disabled={!form.localRoot}
                 title="从本端目录勾选要忽略的文件/文件夹，自动生成规则">从目录选择…</button>
-              <span className="hint">勾选生成规则；也可手写，每行一条 gitignore 风格</span>
+              <span className="hint" style={{ flex: '1 1 180px' }}>勾选生成规则；也可手写，每行一条 gitignore 风格</span>
             </div>
             <textarea className="text-input" style={{ width: '100%', minHeight: 64, fontFamily: 'ui-monospace, monospace', resize: 'vertical' }}
               value={form.ignore} onChange={(e) => set('ignore', e.target.value)}
@@ -228,7 +252,7 @@ function TaskForm({ task, peers, onDone, onError }) {
       )}
 
       {pickOpen && (
-        <div className="modal-mask" style={{ zIndex: 20 }} onClick={() => setPickOpen(false)}>
+        <div className="modal-mask" onClick={() => setPickOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <h3>选择要忽略的内容</h3>
@@ -258,7 +282,7 @@ function TaskForm({ task, peers, onDone, onError }) {
         </div>
       )}
 
-      <div className="modal-foot" style={{ gridColumn: '1 / -1' }}>
+      <div className="modal-foot task-form-foot">
         <button className="btn" onClick={() => onDone()}>取消</button>
         <button className="btn primary" onClick={submit}>{editing ? '保存' : '创建任务'}</button>
       </div>
@@ -266,7 +290,7 @@ function TaskForm({ task, peers, onDone, onError }) {
   );
 }
 
-export default function SyncPage({ invitation = null, onInvitationHandled = () => {} }) {
+export default function SyncPage({ focusId, initialDevice, onDeviceHandled, invitation = null, onInvitationHandled = () => {} }) {
   const [state, setState] = useState({ tasks: [] });
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
@@ -274,7 +298,40 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
   const [formTask, setFormTask] = useState(null); // null | {} 新建 | task 编辑
   const [trashTask, setTrashTask] = useState(null); // 查看回收区的任务
   const [trash, setTrash] = useState([]);
+  const [integrity, setIntegrity] = useState(null);
+  const [checkingIntegrity, setCheckingIntegrity] = useState('');
+  const [previewing, setPreviewing] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [versions, setVersions] = useState(null);
   const [confirmReset, setConfirmReset] = useState(null); // 待确认清空索引的任务
+  const [changeConflict, setChangeConflict] = useState(null);
+  const [changeSelected, setChangeSelected] = useState({});
+  const [changeMode, setChangeMode] = useState({});
+
+  const CHANGE_LABEL = {
+    local: { added: '本端新增', missing: '本端缺失', modified: '本端已修改', changed: '本端已变化' },
+    remote: { added: '从端新增', missing: '从端缺失', modified: '从端已修改', changed: '从端变更' },
+  };
+
+  const openChangeConflict = (task, action, result) => {
+    const files = Array.isArray(result.changedFiles) ? result.changedFiles : [];
+    const selected = {};
+    const modes = {};
+    files.forEach((item) => {
+      const key = `${item.side}:${item.path}`;
+      selected[key] = true;
+      modes[key] = 'file';
+    });
+    setChangeSelected(selected);
+    setChangeMode(modes);
+    setChangeConflict({
+      task,
+      action,
+      error: result.error || '校验期间源文件已变化，请重新预览',
+      changedFiles: files,
+      configChanged: Boolean(result.configChanged),
+    });
+  };
 
   const show = useCallback((text, ok = true) => {
     setMsg({ text, ok });
@@ -285,7 +342,7 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
     try {
       setState(await window.api.sync.state());
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     }
   }, [show]);
 
@@ -303,6 +360,12 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
       .catch(() => {});
     return () => { alive = false; };
   }, []);
+
+  useEffect(() => {
+    if (!initialDevice || invitation) return;
+    setFormTask({ role: 'master', peerDeviceId: initialDevice.deviceId, peerDeviceName: initialDevice.deviceName, peerAddress: initialDevice.network?.preferredAddress || '', peerPort: initialDevice.services?.sync?.port || 7892 });
+    onDeviceHandled?.();
+  }, [initialDevice, invitation, onDeviceHandled]);
 
   useEffect(() => {
     if (!invitation) return;
@@ -327,15 +390,43 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
       if (okMsg) show(okMsg);
       refresh();
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     } finally {
       setBusy(false);
     }
   };
 
-  const start = (t) => guard(() => window.api.sync.start(t.id), `「${t.name}」已启动`);
+  const prepare = (t, action) => guard(async () => {
+    if (action === 'start' && t.role === 'slave') return window.api.sync.start(t.id);
+    setPreviewing(t);
+    try {
+      const result = await window.api.sync.preview(t.id);
+      if (result?.ok === false && result.code === 'SYNC_SOURCE_CHANGED') {
+        openChangeConflict(t, action, result);
+        return;
+      }
+      setPreview({ ...result, action });
+    } finally { setPreviewing(null); }
+  });
+  const start = (t) => prepare(t, 'start');
   const stop = (t) => guard(() => window.api.sync.stop(t.id), `「${t.name}」已停止${t.role === 'master' ? '，对端将收到通知' : ''}`);
-  const runNow = (t) => guard(() => window.api.sync.runNow(t.id));
+  const swapRoles = (t) => {
+    if (!t.pendingRoleSwap && !confirm('交换主从需要两端任务都停止。新主端将成为唯一来源，从端多余文件会移入回收区。交换后不会自动启动，是否继续？')) return;
+    return guard(() => window.api.sync.swapRoles(t.id));
+  };
+  const checkIntegrity = async (task) => {
+    setCheckingIntegrity(task.id);
+    try { setIntegrity({ name: task.name, ...await window.api.sync.checkIntegrity(task.id) }); }
+    catch (error) { show(formatIpcError(error), false); }
+    finally { setCheckingIntegrity(''); }
+  };
+  const runNow = (t) => prepare(t, 'runNow');
+  const openVersions = (t) => guard(async () => setVersions({ task: t, files: await window.api.sync.versions(t.id) }));
+  const restoreOldVersion = (file) => guard(async () => {
+    await window.api.sync.restoreVersion(versions.task.id, file.id, file.path);
+    setVersions({ task: versions.task, files: await window.api.sync.versions(versions.task.id) });
+    show('已恢复旧版本，恢复前的内容也已保存');
+  });
   const removeTask = (t) => guard(() => window.api.sync.removeTask(t.id), `「${t.name}」已删除`);
   const resetIndex = (t) => guard(() => window.api.sync.resetIndex(t.id), '已清空索引，下次同步将全量比对');
   const invitePeer = (t) => guard(async () => {
@@ -348,7 +439,7 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
       setTrash(await window.api.sync.trash(t.id));
       setTrashTask(t);
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     }
   };
 
@@ -358,7 +449,7 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
       show(`已恢复 ${rel}`);
       setTrash(await window.api.sync.trash(trashTask.id));
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     }
   };
 
@@ -368,14 +459,57 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
       show(`已清理 ${r.purged.length} 个回收批次`);
       setTrash(await window.api.sync.trash(trashTask.id));
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
+    }
+  };
+
+  const applyIgnoredChangesAndRetry = async () => {
+    if (!changeConflict) return;
+    const { task, action, changedFiles } = changeConflict;
+    const rules = [];
+    for (const item of changedFiles) {
+      const key = `${item.side}:${item.path}`;
+      if (!changeSelected[key]) continue;
+      const rule = ignoreRuleForFile(item.path, changeMode[key] || 'file');
+      if (rule && !rules.includes(rule)) rules.push(rule);
+    }
+    if (!rules.length) {
+      show('请至少勾选一项要忽略的变化', false);
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await window.api.sync.appendIgnore(task.id, rules);
+      setChangeConflict(null);
+      show(`已加入 ${res?.added ?? rules.length} 条忽略规则，正在重新预览…`);
+      await refresh();
+      setPreviewing(task);
+      try {
+        const nextPreview = await window.api.sync.preview(task.id);
+        if (nextPreview?.ok === false && nextPreview.code === 'SYNC_SOURCE_CHANGED') {
+          openChangeConflict(task, action, nextPreview);
+          return;
+        }
+        setPreview({ ...nextPreview, action });
+      } finally {
+        setPreviewing(null);
+      }
+    } catch (e) {
+      show(formatIpcError(e), false);
+    } finally {
+      setBusy(false);
     }
   };
 
   const tasks = state.tasks || [];
+  const focusRef = useRef(null);
+  const focusAvailable = tasks.some((task) => task.id === focusId);
+  useEffect(() => {
+    if (focusAvailable) focusRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [focusId, focusAvailable]);
 
   return (
-    <div className="page app-page-surface">
+    <div className="app-page-surface">
       <div className="page-head">
         <div>
           <h2>文件同步</h2>
@@ -394,15 +528,19 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
         </div>
       )}
 
-      {tasks.map((t) => {
+      {[...tasks].sort((a, b) => Number(b.id === focusId) - Number(a.id === focusId)).map((t) => {
         const s = t.status || {};
-        const running = Boolean(s.started || s.running);
+        const running = Boolean(s.initializing || s.started || s.running);
+        const syncActive = Boolean(s.running || s.initializing);
         const peerLinked = Boolean(t.peerLinkedAt || s.lastSyncAt);
         return (
-          <div key={t.id} className="settings" style={{ marginBottom: 14 }}>
+          <div key={t.id} className={`settings ${t.id === focusId ? 'notification-focus' : ''}`} ref={t.id === focusId ? focusRef : null} style={{ marginBottom: 14 }}>
             <div className="setting-row">
               <strong style={{ fontSize: 15 }}>{t.name || '未命名任务'}</strong>
               <span className="badge">{ROLE_LABEL[t.role]}</span>
+              {t.role === 'master' && <span className="badge" title={s.lastVerifiedAt ? '上次内容校验 ' + new Date(s.lastVerifiedAt).toLocaleString() : '本次运行尚未完成内容校验'}>
+                {{ fast: '快速同步', smart: '智能同步', strict: '严格同步' }[t.syncMode] || '智能同步'}
+              </span>}
               <TaskStatusBadge task={t} />
               {running && t.role === 'master' && <span className="btn ghost" style={{ cursor: 'default' }} title="停止后才能修改配置">🔒 配置已锁定</span>}
               <span style={{ flex: 1 }} />
@@ -433,31 +571,39 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
                   {peerLinked ? '从端已关联' : '邀请从端'}
                 </button>
               )}
+              {t.role === 'master' && (checkingIntegrity === t.id
+                ? <button className="btn" onClick={() => window.api.sync.cancelIntegrity(t.id)}>取消内容校验</button>
+                : <button className="btn" disabled={busy || syncActive || !!checkingIntegrity} onClick={() => checkIntegrity(t)}>校验文件内容</button>)}
               {running ? (
                 <>
                   {t.role === 'master' && (
                     <>
-                      <button className="btn primary" onClick={() => runNow(t)} disabled={busy}
-                        title="手动触发一轮全量同步">立即同步</button>
-                      <button className="btn ghost" onClick={() => setConfirmReset(t)} disabled={busy}
+                      <button className={`btn ${syncActive && !s.review ? '' : 'primary'}`} onClick={() => runNow(t)} disabled={busy || (syncActive && !s.review)}
+                        title={syncActive ? '正在执行同步，请等待本轮完成' : '预览本轮新增、覆盖和回收文件后执行'}>
+                        {syncActive && !s.review ? '同步中…' : (s.review ? '查看并确认批量变更' : '预览并同步')}
+                      </button>
+                      <button className="btn ghost" onClick={() => setConfirmReset(t)} disabled={busy || syncActive}
                         title="清空该任务的同步索引；下次同步将全量比对推送所有文件">清空索引</button>
                     </>
                   )}
                   {t.role === 'slave' && (
                     <button className="btn" onClick={() => openTrash(t)} disabled={busy}>回收区</button>
                   )}
-                  <button className="btn danger" onClick={() => stop(t)} disabled={busy}>停止</button>
+                  <button className="btn danger" onClick={() => stop(t)} disabled={busy && !s.initializing}>停止</button>
                   <span className="hint" style={{ cursor: 'default' }} title="运行中的任务不可修改配置或删除，请先停止">编辑 / 删除需先停止</span>
                 </>
               ) : (
                 <>
-                  <button className="btn primary" onClick={() => start(t)} disabled={busy}>启动</button>
-                  <button className="btn" onClick={() => setFormTask(t)} disabled={busy}>编辑</button>
+                  <button className="btn primary" onClick={() => start(t)} disabled={busy || !!t.pendingRoleSwap}>{t.role === 'master' ? '预览并启动' : '启动'}</button>
+                  <button className="btn" onClick={() => openVersions(t)} disabled={busy}>历史版本</button>
+                  <button className="btn" onClick={() => swapRoles(t)} disabled={busy}>{t.pendingRoleSwap ? '重试角色交换' : '交换主从'}</button>
+                  <button className="btn" onClick={() => setFormTask(t)} disabled={busy || !!t.pendingRoleSwap}>编辑</button>
                   {t.role === 'slave' && <button className="btn" onClick={() => openTrash(t)} disabled={busy}>回收区</button>}
-                  <button className="btn danger" onClick={() => removeTask(t)} disabled={busy}>删除</button>
+                  <button className="btn danger" onClick={() => removeTask(t)} disabled={busy || !!t.pendingRoleSwap}>删除</button>
                 </>
               )}
             </div>
+            {s.review && <p className="hint warn-text" style={{ padding: '0 12px' }}>覆盖 {s.review.overwrites} 项，回收 {s.review.trash} 项，已达到 {s.review.limit} 项的确认阈值。</p>}
             {s.lastError && !running && <p className="hint warn-text" style={{ padding: '0 12px' }}>最近错误：{s.lastError}</p>}
             {(t.pairKey || (t.history || []).length > 0) && (
               <div className="setting-row" style={{ borderTop: '1px dashed var(--border)', paddingTop: 8, marginTop: 6 }}>
@@ -482,7 +628,7 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
       })}
 
       {formTask && (
-        <Modal title={formTask.id ? '编辑同步任务' : formTask.invitationId ? '接受主端同步邀请' : '新建同步任务'} onClose={() => setFormTask(null)}>
+        <Modal className="sync-task-modal" title={formTask.id ? '编辑同步任务' : formTask.invitationId ? '接受主端同步邀请' : '新建同步任务'} onClose={() => setFormTask(null)}>
           <TaskForm
             task={formTask}
             peers={peers}
@@ -521,6 +667,140 @@ export default function SyncPage({ invitation = null, onInvitationHandled = () =
           )}
         </Modal>
       )}
+
+      {integrity && <Modal title={`内容校验 · ${integrity.name}`} onClose={() => setIntegrity(null)}>
+        <p>比较两端共有文件 {integrity.checked} 项，发现内容差异 {integrity.differences} 项。</p>
+        <p className="hint">校验仅报告两端共有路径的内容差异，保留现有文件。</p>
+        <div className="sync-preview-files">{integrity.paths.map((rel) => <div className="mono" key={rel}>{rel}</div>)}</div>
+        {integrity.differences > integrity.paths.length && <p className="hint">列表仅显示前 200 项。</p>}
+      </Modal>}
+
+      {previewing && (() => {
+        const livePreview = tasks.find((item) => item.id === previewing.id)?.status?.preview;
+        const phaseText = livePreview?.phase === 'verifying'
+          ? `正在校验文件内容 ${livePreview.done || 0} / ${livePreview.total || 0}`
+          : livePreview?.phase === 'listing'
+            ? '正在获取对端目录清单…'
+            : '正在扫描本端目录…';
+        return (
+          <Modal title={`正在生成预览 · ${previewing.name}`} onClose={() => window.api.sync.cancelPreview(previewing.id)}>
+            <p className="hint">{phaseText}</p>
+            {livePreview?.phase === 'verifying' && livePreview.total > 0 && (
+              <progress
+                max={livePreview.total}
+                value={livePreview.done || 0}
+                style={{ width: '100%', marginTop: 10, accentColor: 'var(--accent)' }}
+              />
+            )}
+            <p className="hint" style={{ marginTop: 10 }}>大目录首次逐文件校验耗时较长；如需只按大小和修改时间快速比对，可在编辑任务中切换为「快速同步」。</p>
+            <div className="modal-foot"><button className="btn" onClick={() => window.api.sync.cancelPreview(previewing.id)}>取消预览</button></div>
+          </Modal>
+        );
+      })()}
+
+      {preview && (
+        <Modal title={`同步变更预览 — ${preview.taskName}`} onClose={() => !busy && setPreview(null)}>
+          <p>方向：本机主端 → 指定从端。确认后{preview.action === 'start' ? '启动自动同步' : '执行一轮同步'}；之后自动同步会继续按此方向运行。</p>
+          <p className="hint">覆盖前保存旧版本，默认保留 30 天；回收文件按任务回收区规则保留。执行前会检查目录变化，变化后需重新预览。</p>
+          <div className="sync-preview-summary">
+            <strong>新增 {preview.additions.length}</strong><strong>覆盖 {preview.overwrites.length}</strong><strong>回收 {preview.trash.length}</strong>
+          </div>
+          <div className="sync-preview-files">
+            {[['新增', preview.additions], ['覆盖', preview.overwrites], ['回收', preview.trash]].map(([label, files]) => (
+              <div key={label}><h4>{label}（{files.length}）</h4>{files.slice(0, 200).map((file) => <div className="mono" key={file}>{file}</div>)}{files.length > 200 && <p className="hint">仅展示前 200 项，总数见上方。</p>}</div>
+            ))}
+          </div>
+          <div className="modal-foot">
+            <button className="btn" disabled={busy} onClick={() => setPreview(null)}>取消</button>
+            <button className="btn primary" disabled={busy} onClick={() => guard(async () => {
+              const approved = preview;
+              setPreview(null);
+              const result = await window.api.sync[approved.action === 'start' ? 'start' : 'runNow'](approved.taskId, approved.token);
+              if (result?.ok === false && result.code === 'SYNC_SOURCE_CHANGED') {
+                const targetTask = tasks.find((item) => item.id === approved.taskId) || { id: approved.taskId, name: approved.taskName };
+                openChangeConflict(targetTask, approved.action, result);
+                return;
+              }
+              if (!result?.ok) throw new Error(result?.error || '同步未执行');
+              show(approved.action === 'start' ? '任务已启动' : '同步已执行');
+            })}>确认{preview.action === 'start' ? '并启动自动同步' : '执行本轮同步'}</button>
+          </div>
+        </Modal>
+      )}
+
+      {versions && (
+        <Modal title={`历史版本 — ${versions.task.name}`} onClose={() => !busy && setVersions(null)}>
+          <p className="hint">任务停止时可恢复。恢复前的当前文件也会保存为一个版本；旧版本默认保留 30 天。</p>
+          {!versions.files.length ? <p className="empty">暂无被覆盖文件的历史版本</p> : <div className="sync-preview-files">
+            {versions.files.map((file) => <div className="trash-item" key={`${file.id}/${file.path}`}><div><code className="mono">{file.path}</code><p className="hint">{new Date(file.at).toLocaleString()} · {file.size} 字节</p></div><button className="btn small" disabled={busy} onClick={() => restoreOldVersion(file)}>恢复此版本</button></div>)}
+          </div>}
+        </Modal>
+      )}
+
+      {changeConflict && (() => {
+        const { task, action, error, changedFiles, configChanged } = changeConflict;
+        const allChecked = changedFiles.length > 0 && changedFiles.every((item) => changeSelected[`${item.side}:${item.path}`]);
+        const selectedCount = changedFiles.filter((item) => changeSelected[`${item.side}:${item.path}`]).length;
+        const toggleAll = () => {
+          const next = {};
+          changedFiles.forEach((item) => { next[`${item.side}:${item.path}`] = !allChecked; });
+          setChangeSelected(next);
+        };
+        return (
+          <Modal className="sync-task-modal" title={`检测到文件变化 — ${task.name || '同步任务'}`} onClose={() => !busy && setChangeConflict(null)}>
+            <p>{error}</p>
+            {configChanged && <p className="hint warn-text" style={{ marginTop: 6 }}>任务配置在预览后发生变化，建议直接重新预览。</p>}
+            {changedFiles.length > 0 ? (
+              <>
+                <div className="sync-change-toolbar">
+                  <span className="hint">共检测到 {changedFiles.length} 项变化，已选 {selectedCount} 项</span>
+                  <button className="btn small ghost" onClick={toggleAll}>{allChecked ? '取消全选' : '全选'}</button>
+                </div>
+                <div className="sync-change-list">
+                  {changedFiles.map((item) => {
+                    const key = `${item.side}:${item.path}`;
+                    const parent = parentDirOf(item.path);
+                    const mode = changeMode[key] || 'file';
+                    const reasonText = CHANGE_LABEL[item.side]?.[item.reason] || (item.side === 'remote' ? '从端变更' : '本端已变化');
+                    return (
+                      <div className="sync-change-item" key={key}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(changeSelected[key])}
+                          onChange={(ev) => setChangeSelected((prev) => ({ ...prev, [key]: ev.target.checked }))}
+                        />
+                        <code className="mono sync-change-path">{item.path}</code>
+                        <span className="badge">{reasonText}</span>
+                        {parent && (
+                          <button
+                            className="btn small ghost"
+                            title={mode === 'dir' ? '点击改为仅忽略此文件' : `点击改为忽略整个目录 ${parent}/`}
+                            onClick={() => setChangeMode((prev) => ({ ...prev, [key]: mode === 'dir' ? 'file' : 'dir' }))}
+                          >
+                            {mode === 'dir' ? `忽略目录 ${parent}/` : '仅忽略此文件'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="hint">将高频变动文件或目录（如临时文件、缓存、日志、<code>.git/</code>）加入忽略规则后，可继续正常同步。</p>
+              </>
+            ) : (
+              <p className="hint" style={{ marginTop: 8 }}>未定位到具体变动文件，可直接点击「仅重新预览」重试。</p>
+            )}
+            <div className="modal-foot">
+              <button className="btn" disabled={busy} onClick={() => setChangeConflict(null)}>取消</button>
+              <button className="btn" disabled={busy} onClick={() => { setChangeConflict(null); prepare(task, action); }}>仅重新预览</button>
+              {changedFiles.length > 0 && (
+                <button className="btn primary" disabled={busy || selectedCount === 0} onClick={applyIgnoredChangesAndRetry}>
+                  加入忽略规则并重新预览
+                </button>
+              )}
+            </div>
+          </Modal>
+        );
+      })()}
 
       {confirmReset && (
         <Modal title={`确认清空索引 — ${confirmReset.name}`} onClose={() => setConfirmReset(null)}>

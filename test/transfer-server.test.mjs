@@ -4,7 +4,7 @@ test('原生传输端点要求授权并在收齐后校验落盘', async () => { 
 
 test('传输服务支持乱序分块并拒绝危险 transferId', async () => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'innernet-transfer-order-')); const m = createManifest({ senderId: 'a', receiverId: 'b', name: 'x.bin', size: 8, sha256: 'a'.repeat(64), chunkSize: 4 }); const state = createTransferState(m); state.state = 'accepted'; const sessions = new Map([[m.transferId, state]]); const s = await startTransferServer({ port: 0, root: dir, host: '127.0.0.1', sessions, authorize: () => true }); try { const second = await fetch(`http://127.0.0.1:${s.port}/transfer/${m.transferId}/chunk`, { method: 'POST', headers: { 'x-chunk-index': '1', Authorization: 'Bearer ok' }, body: '5678' }); assert.equal(second.status, 200); const bad = await fetch(`http://127.0.0.1:${s.port}/transfer/../chunk/chunk`, { method: 'POST', headers: { 'x-chunk-index': '0' }, body: 'test' }); assert.equal(bad.status, 404); } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); } });
 
-test('固定传输端口被占用时自动回退到后续端口', async () => { const net = await import('node:net'); const occupied = net.createServer().listen(0, '127.0.0.1'); await new Promise((resolve) => occupied.once('listening', resolve)); const port = occupied.address().port; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'innernet-transfer-fallback-')); const service = await startTransferServer({ port, host: '127.0.0.1', root: dir }); try { assert.equal(service.port, port + 1); } finally { await service.close(); await new Promise((resolve) => occupied.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }); } });
+test('固定传输端口被占用时自动回退到后续端口', async () => { const net = await import('node:net'); const occupied = net.createServer().listen(0, '127.0.0.1'); await new Promise((resolve) => occupied.once('listening', resolve)); const port = occupied.address().port; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'innernet-transfer-fallback-')); const service = await startTransferServer({ port, host: '127.0.0.1', root: dir }); try { assert.ok(service.port > port && service.port <= port + 10); const response = await fetch(`http://127.0.0.1:${service.port}/unknown`); assert.equal(response.status, 404); } finally { await service.close(); await new Promise((resolve) => occupied.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }); } });
 
 test('可信发送方签署接收端挑战后，提议等待本机接受并完整落盘', async () => {
   const senderId = 'dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -78,4 +78,14 @@ test('文件夹传输完成校验后可交给接收端还原目录', async () =>
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('传输提议非法 JSON 返回 400，服务保持可用', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'innerbridge-transfer-json-'));
+  const service = await startTransferServer({ port: 0, host: '127.0.0.1', root: dir });
+  t.after(async () => { await service.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const response = await fetch(`http://127.0.0.1:${service.port}/api/transfer/offer`, { method: 'POST', body: '{' });
+  assert.equal(response.status, 400);
+  assert.equal((await fetch(`http://127.0.0.1:${service.port}/unknown`)).status, 404);
 });

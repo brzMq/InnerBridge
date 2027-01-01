@@ -25,6 +25,7 @@ function loadOrCreateIdentity(file, details = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const now = new Date().toISOString();
   const device = normalizeDevice({ ...stored, ...details, deviceId: stored.deviceId || createDeviceId(), hostname: details.hostname || stored.hostname || os.hostname(), presence: stored.presence || { firstSeenAt: now, lastSeenAt: now, source: 'local' }, identity: ensureIdentityKeys(file, stored.identity) });
-  writeAtomic(file, device); return device;
+  if (JSON.stringify(stored) !== JSON.stringify(device)) writeAtomic(file, device);
+  return device;
 }
 module.exports = { loadOrCreateIdentity, fingerprint };

@@ -1,4 +1,6 @@
+import { mountBlocker } from '../../core/service-access.mjs';
 import React, { useCallback, useEffect, useState } from 'react';
+import { formatIpcError } from '../lib/sync-ignore.js';
 
 function Modal({ title, onClose, children }) {
   return (
@@ -14,7 +16,7 @@ function Modal({ title, onClose, children }) {
   );
 }
 
-const DEFAULT_HOST = '192.168.5.50';
+const DEFAULT_HOST = '';
 
 const newId = () =>
   crypto.randomUUID
@@ -49,7 +51,7 @@ function mergeMounts(existing, targetHost, incoming) {
   return [...others, ...merged];
 }
 
-function ApiSyncPanel({ host, setHost, hostStatus, knownHosts, onEditHost, onRemoveHost, onImported, home = '', root = '' }) {
+function ApiSyncPanel({ host, port, setHost, hostStatus, hostMounts, knownHosts, onEditHost, onRemoveHost, onImported, home = '', root = '' }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
 
@@ -67,7 +69,7 @@ function ApiSyncPanel({ host, setHost, hostStatus, knownHosts, onEditHost, onRem
     setBusy(true);
     try {
       const target = host.trim();
-      const list = await window.api.shares.apiPull({ host: target });
+      const list = await window.api.shares.apiPull({ host: target, port });
       if (!list.length) throw new Error('对端没有可同步的共享');
       const existing = await window.api.mounts.list();
       // 同步时把对端已删除的旧记录连同本地空目录一起清掉：
@@ -94,50 +96,77 @@ function ApiSyncPanel({ host, setHost, hostStatus, knownHosts, onEditHost, onRem
       show(parts.join('，'));
       onImported && onImported();
     } catch (e) {
-      show(String(e.message || e), false);
+      const error = formatIpcError(e);
+      const hint = /fetch failed|timeout|aborted/i.test(error) ? '。请确认 Windows 上的 InnerBridge 正在运行，并检查防火墙是否允许共享清单端口。' : '';
+      show(error + hint, false);
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="settings host-sync-panel">
-      <div className="setting-row host-sync-row">
-        <span className="k">Windows 主机</span>
+    <div className="settings mount-card">
+      <div className="mount-card-head">
+        <div>
+          <h3>Windows 主机与共享清单</h3>
+          <p className="hint">配对后可拉取该主机的共享名和账号；统一密码仅保存在本机并加密存储。</p>
+        </div>
+        <span className={hostStatus?.hasPassword ? 'badge ok' : 'badge warn'}>
+          {hostStatus?.hasPassword
+            ? `已设密码${hostStatus.updatedAt ? ` · ${new Date(hostStatus.updatedAt).toLocaleDateString()}` : ''}`
+            : '未设统一密码'}
+        </span>
+      </div>
+
+      {hostMounts.length === 0 && (
+        <ol className="mount-setup-steps">
+          <li><strong>拉取共享清单</strong><span>先在 Windows 创建共享并完成设备配对。</span></li>
+          <li><strong>设置 SMB 密码</strong><span>{hostStatus?.hasPassword ? '本机已保存主机统一密码。' : '填写创建共享时使用的 Windows SMB 账号密码。'}</span></li>
+          <li><strong>挂载并访问</strong><span>在下方清单中挂载共享，即可在聚合目录下访问。</span></li>
+        </ol>
+      )}
+
+      <div className="mount-host-grid">
+        <span className="k">主机地址</span>
         <input
           className="text-input"
           list="known-windows-hosts"
-          placeholder="主机 IP"
+          placeholder="例如 192.168.5.50"
+          aria-label="Windows 主机地址"
           value={host}
           onChange={(e) => setHost(e.target.value)}
         />
         <datalist id="known-windows-hosts">
           {knownHosts.map((item) => <option value={item} key={item} />)}
         </datalist>
-        <span className={hostStatus?.hasPassword ? 'badge ok' : 'badge warn'}>
+        <div className="mount-host-actions">
+          {port && <span className="hint">清单端口 {port}</span>}
+          <button className="btn small primary" onClick={pull} disabled={busy || !host.trim()}>
+            {busy ? '拉取中…' : '拉取共享清单'}
+          </button>
+        </div>
+
+        <span className="k">统一密码</span>
+        <span className="hint">
           {hostStatus?.hasPassword
-            ? `已设密码${hostStatus.updatedAt ? ` · ${new Date(hostStatus.updatedAt).toLocaleDateString()}` : ''}`
-            : '未设统一密码'}
+            ? '已在本机加密保存，自动应用于该主机的所有共享。'
+            : '尚未保存密码；设置后该主机下所有共享均可直接挂载。'}
         </span>
-        <button className="btn small" disabled={!host.trim()} onClick={() => onEditHost(host.trim(), Boolean(hostStatus?.hasPassword))}>
-          {hostStatus?.hasPassword ? '更新密码' : '设置密码'}
-        </button>
-        {hostStatus?.hasPassword && (
-          <button className="btn small danger" onClick={() => onRemoveHost(host.trim())}>删除密码</button>
-        )}
-        <button className="btn small primary" onClick={pull} disabled={busy || !host.trim()}>
-          {busy ? '拉取中…' : '拉取共享清单'}
-        </button>
+        <div className="mount-host-actions">
+          <button className="btn small" disabled={!host.trim()} onClick={() => onEditHost(host.trim(), Boolean(hostStatus?.hasPassword))}>
+            {hostStatus?.hasPassword ? '更新密码' : '设置密码'}
+          </button>
+          {hostStatus?.hasPassword && (
+            <button className="btn small danger" onClick={() => onRemoveHost(host.trim())}>删除密码</button>
+          )}
+        </div>
       </div>
-      <p className="hint host-sync-hint">
-        配对后可同步该主机的共享名和账号；统一密码仅保存在本机，并自动用于该主机的所有共享。
-      </p>
       {msg && <div className={`toast ${msg.ok ? '' : 'err'}`}>{msg.text}</div>}
     </div>
   );
 }
 
-export default function MountManager({ sys }) {
+export default function MountManager({ sys, overlay, initialHost, initialPort }) {
   const [mounts, setMounts] = useState([]);
   const [mode, setMode] = useState('autofs'); // autofs(LaunchAgent) | manual
   const [root, setRoot] = useState(''); // 聚合根目录
@@ -145,11 +174,12 @@ export default function MountManager({ sys }) {
   const [showImport, setShowImport] = useState(false);
   const [editing, setEditing] = useState(null);
   const [hostPasswords, setHostPasswords] = useState({}); // { [host]: { hasPassword, updatedAt } }
-  const [syncHost, setSyncHost] = useState(DEFAULT_HOST);
+  const [syncHost, setSyncHost] = useState(initialHost || DEFAULT_HOST);
   const [editingHost, setEditingHost] = useState(null); // { host, currentPassword } | null
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
 
+  const blocked = mounts.filter(m => mountBlocker(m.host, overlay));
   const home = sys.home || '';
 
   const show = useCallback((text, ok = true) => {
@@ -182,7 +212,7 @@ export default function MountManager({ sys }) {
   }, []);
 
   useEffect(() => {
-    refresh().catch((e) => show(String(e.message || e), false));
+    refresh().catch((e) => show(formatIpcError(e), false));
   }, [refresh, show]);
 
   // 后台守护可能在网络恢复后自行完成挂载，页面停留期间定时同步真实状态。
@@ -204,7 +234,7 @@ export default function MountManager({ sys }) {
         show(`自动挂载已启用并验证，已挂载 ${res.mounted.length} 个共享。`);
       }
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     } finally {
       await refreshMountStatus().catch(() => {});
       setBusy(false);
@@ -218,12 +248,13 @@ export default function MountManager({ sys }) {
     let already = 0;
     try {
       for (const m of normalizeRoot(mounts)) {
+        if (mountBlocker(m.host, overlay)) continue;
         try {
           const result = await window.api.mounts.mountOne(m);
           if (result?.alreadyMounted) already++;
           else done++;
         } catch (e) {
-          show(`「${m.shareName}」挂载失败: ${String(e.message || e)}`, false);
+          show(`「${m.shareName}」挂载失败: ${formatIpcError(e)}`, false);
         }
       }
       if (done || already) {
@@ -244,7 +275,7 @@ export default function MountManager({ sys }) {
       const result = await window.api.mounts.mountOne(m);
       show(result?.alreadyMounted ? `「${m.shareName}」已经挂载，无需重复操作` : `已挂载 ${m.shareName}`);
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     } finally {
       await refreshMountStatus().catch(() => {});
       setBusy(false);
@@ -262,7 +293,7 @@ export default function MountManager({ sys }) {
         show(`已卸载 ${m.shareName}${cleanup}`);
       }
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     } finally {
       await refreshMountStatus().catch(() => {});
       setBusy(false);
@@ -289,7 +320,7 @@ export default function MountManager({ sys }) {
       await saveAndReload(next);
       show(`已移除 ${m.shareName}${cleanup}`);
     } catch (e) {
-      show(String(e.message || e), false);
+      show(formatIpcError(e), false);
     } finally {
       setBusy(false);
     }
@@ -326,7 +357,7 @@ export default function MountManager({ sys }) {
   const selectedHostStatus = hostPasswords[syncHost.trim()];
 
   return (
-    <div className="page app-page-surface">
+    <div className="app-page-surface">
       <div className="page-head">
         <div>
           <h2>聚合挂载</h2>
@@ -338,7 +369,95 @@ export default function MountManager({ sys }) {
         </div>
       </div>
 
-      <div className="settings">
+      <ApiSyncPanel
+        host={syncHost}
+        port={syncHost.trim() === initialHost ? initialPort : undefined}
+        hostMounts={mounts.filter((item) => item.host === syncHost.trim())}
+        setHost={setSyncHost}
+        hostStatus={selectedHostStatus}
+        knownHosts={knownHosts}
+        onEditHost={(host, hasPassword) => setEditingHost({ host, hasPassword })}
+        onRemoveHost={removeHostPassword}
+        onImported={refresh}
+        home={home}
+        root={root}
+      />
+
+      <div className="settings mount-card">
+        <div className="mount-card-head">
+          <div>
+            <h3>共享挂载清单</h3>
+            <p className="hint">已挂载 {mounts.filter((item) => item.mounted).length} / 共 {mounts.length} 项</p>
+          </div>
+          {mounts.length > 0 && (
+            mode === 'autofs' ? (
+              <button className="btn small primary" onClick={applyAutofs} disabled={busy || blocked.length > 0}>
+                {busy ? '配置中…' : '启用并验证自动挂载'}
+              </button>
+            ) : (
+              <button className="btn small primary" onClick={mountAll} disabled={busy || blocked.length === mounts.length}>
+                {busy ? '挂载中…' : '挂载全部'}
+              </button>
+            )
+          )}
+        </div>
+
+        {blocked.length > 0 && <p className="hint warn-text">{blocked.length} 个共享通过 no-tun 连接。{mode === 'manual' ? '挂载全部会跳过这些共享。' : '请改用局域网地址或 TUN 后再启用自动挂载。'}</p>}
+        {mounts.length === 0 ? (
+          <div className="empty" style={{ padding: '24px 0' }}>
+            <div className="empty-icon">🔗</div>
+            <p>还没有挂载项</p>
+            <p className="sub">先在上方拉取已配对 Windows 主机的共享清单，也可导入清单或手动添加</p>
+          </div>
+        ) : (
+          <div className="mount-list">
+            {mounts.map((m) => (
+              <div className="mount-item" key={m.id}>
+                <div className="mount-info">
+                  <span className="dir-icon">📁</span>
+                  <div>
+                    <h3>{m.shareName}</h3>
+                    <p className="path mono">
+                      smb://{m.account}@{m.host}/{m.shareName} → {resolvedMountPoint(m)}
+                    </p>
+                    {mountBlocker(m.host, overlay) && <p className="hint">{mountBlocker(m.host, overlay)}</p>}
+                    {!m.password && !hostPasswords[m.host]?.hasPassword && (
+                      <p className="hint warn-text">未设置密码且该主机也无统一密码，挂载会失败，点「编辑」或上方「设置密码」</p>
+                    )}
+                  </div>
+                </div>
+                <span className={`badge mount-status ${m.mounted ? 'ok' : 'neutral'}`}>
+                  {m.mounted ? '已挂载' : '未挂载'}
+                </span>
+                <div className="mount-actions">
+                  {mode === 'manual' && !m.mounted && (
+                    <button className="btn small primary" onClick={() => mountOneItem(m)} disabled={busy || !!mountBlocker(m.host, overlay)}>
+                      挂载
+                    </button>
+                  )}
+                  <button className="btn small" onClick={() => unmountOne(m)} disabled={busy || !m.mounted}>
+                    卸载
+                  </button>
+                  <button className="btn small" onClick={() => setEditing(m)} disabled={busy}>
+                    编辑
+                  </button>
+                  <button className="btn small danger" onClick={() => removeMount(m)} disabled={busy}>
+                    移除
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="settings mount-card">
+        <div className="mount-card-head">
+          <div>
+            <h3>挂载策略设置</h3>
+            <p className="hint">低频配置：调整聚合根目录与后台自动重挂方式。</p>
+          </div>
+        </div>
         <div className="setting-row">
           <span className="k">聚合根目录</span>
           <input
@@ -360,15 +479,6 @@ export default function MountManager({ sys }) {
                 手动 (mount_smbfs)
               </button>
             </div>
-            {mode === 'autofs' ? (
-              <button className="btn small primary" onClick={applyAutofs} disabled={busy}>
-                {busy ? '配置中…' : '启用并验证'}
-              </button>
-            ) : (
-              <button className="btn small primary" onClick={mountAll} disabled={busy}>
-                {busy ? '挂载中…' : '挂载全部'}
-              </button>
-            )}
           </div>
           <span className="hint">
             {mode === 'autofs'
@@ -377,67 +487,6 @@ export default function MountManager({ sys }) {
           </span>
         </div>
       </div>
-
-      <ApiSyncPanel
-        host={syncHost}
-        setHost={setSyncHost}
-        hostStatus={selectedHostStatus}
-        knownHosts={knownHosts}
-        onEditHost={(host, hasPassword) => setEditingHost({ host, hasPassword })}
-        onRemoveHost={removeHostPassword}
-        onImported={refresh}
-        home={home}
-        root={root}
-      />
-
-      {mounts.length === 0 ? (
-        <div className="empty">
-          <div className="empty-icon">🔗</div>
-          <p>还没有挂载项</p>
-          <p className="sub">点「导入清单」粘贴 Windows 端导出的 JSON，或手动添加</p>
-        </div>
-      ) : (
-        <div className="mount-list">
-          {mounts.map((m) => (
-            <div className="mount-item" key={m.id}>
-                <div className="mount-info">
-                  <span className="dir-icon">📁</span>
-                  <div>
-                    <h3>{m.shareName}</h3>
-                    <p className="path mono">
-                      smb://{m.account}@{m.host}/{m.shareName} → {resolvedMountPoint(m)}
-                    </p>
-                    {!m.password && hostPasswords[m.host]?.hasPassword && (
-                      <p className="hint">本机无独立密码，将使用主机 {m.host} 的统一密码</p>
-                    )}
-                    {!m.password && !hostPasswords[m.host]?.hasPassword && (
-                      <p className="hint warn-text">未设置密码且该主机也无统一密码，挂载会失败，点「编辑」填写</p>
-                    )}
-                  </div>
-                </div>
-                <span className={`badge mount-status ${m.mounted ? 'ok' : 'neutral'}`}>
-                  {m.mounted ? '已挂载' : '未挂载'}
-                </span>
-                <div className="mount-actions">
-                  {mode === 'manual' && (
-                    <button className="btn small" onClick={() => mountOneItem(m)} disabled={busy}>
-                      挂载
-                    </button>
-                  )}
-                  <button className="btn small" onClick={() => unmountOne(m)} disabled={busy}>
-                    卸载
-                  </button>
-                  <button className="btn small" onClick={() => setEditing(m)} disabled={busy}>
-                    编辑
-                  </button>
-                  <button className="btn small danger" onClick={() => removeMount(m)} disabled={busy}>
-                    移除
-                  </button>
-                </div>
-            </div>
-          ))}
-        </div>
-      )}
 
       {showAdd && (
         <Modal title="添加共享" onClose={() => setShowAdd(false)}>
@@ -476,13 +525,13 @@ export default function MountManager({ sys }) {
             hasPassword={editingHost.hasPassword}
             onSubmit={async (password) => {
               const result = await window.api.host.set({ host: editingHost.host, password });
+              await refresh();
               setEditingHost(null);
               show(
                 result?.propagated
                   ? `已为 ${editingHost.host} 设置统一密码，覆盖 ${result.propagated} 个共享`
                   : `已为 ${editingHost.host} 设置统一密码`
               );
-              refresh();
             }}
             onCancel={() => setEditingHost(null)}
           />
@@ -502,15 +551,33 @@ export default function MountManager({ sys }) {
 
 function HostPasswordForm({ host, hasPassword, onSubmit, onCancel }) {
   const [password, setPassword] = useState('');
+  const [reveal, setReveal] = useState(false);
   const [err, setErr] = useState('');
-  const submit = () => {
+  const submit = async () => {
     if (!password) return setErr('请输入密码');
-    onSubmit(password);
+    try {
+      await onSubmit(password);
+    } catch (e) {
+      setErr(formatIpcError(e));
+    }
   };
   return (
     <div className="form">
       <p className="hint">主机：<code className="mono">{host}</code></p>
-      <label>新密码<input value={password} onChange={(e) => setPassword(e.target.value)} placeholder={hasPassword ? '新密码将覆盖原值' : '该主机的统一密码'} /></label>
+      <label>
+        新密码
+        <div className="row">
+          <input
+            type={reveal ? 'text' : 'password'}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder={hasPassword ? '新密码将覆盖原值' : '该主机的统一密码'}
+          />
+          <button className="btn small ghost" type="button" onClick={() => setReveal((v) => !v)}>
+            {reveal ? '隐藏' : '显示'}
+          </button>
+        </div>
+      </label>
       {hasPassword && <p className="hint warn-text">更新后会覆盖该主机所有现有共享的密码。</p>}
       {err && <p className="error">{err}</p>}
       <div className="modal-foot">
@@ -526,18 +593,21 @@ function MountForm({ root, initial = null, hostHasPassword = false, onSubmit, on
   const [host, setHost] = useState(initial?.host || DEFAULT_HOST);
   const [shareName, setShareName] = useState(initial?.shareName || '');
   const [account, setAccount] = useState(initial?.account || 'share');
-  const [password, setPassword] = useState(initial?.password || '');
+  const [password, setPassword] = useState('');
+  const [reveal, setReveal] = useState(false);
+  const [clearPassword, setClearPassword] = useState(false);
   const [err, setErr] = useState('');
 
   const submit = () => {
     if (!shareName.trim()) return setErr('请填写共享名');
     if (!host.trim()) return setErr('请填写主机 IP');
+    const nextPassword = clearPassword ? '' : (password || (isEdit ? (initial?.password || '') : ''));
     onSubmit({
       id: initial?.id || newId(),
       host: host.trim(),
       shareName: shareName.trim(),
       account: account.trim() || 'share',
-      password,
+      password: nextPassword,
       mountPoint: initial?.mountPoint || '',
     });
   };
@@ -559,9 +629,26 @@ function MountForm({ root, initial = null, hostHasPassword = false, onSubmit, on
         </label>
         <label>
           密码
-          <input value={password} onChange={(e) => setPassword(e.target.value)} placeholder={isEdit ? '留空保持原密码' : '留空挂载时再填'} />
+          <div className="row">
+            <input
+              type={reveal ? 'text' : 'password'}
+              disabled={clearPassword}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder={isEdit ? '留空保持原密码' : '留空挂载时再填'}
+            />
+            <button className="btn small ghost" type="button" disabled={clearPassword} onClick={() => setReveal((v) => !v)}>
+              {reveal ? '隐藏' : '显示'}
+            </button>
+          </div>
         </label>
       </div>
+      {isEdit && initial?.password && hostHasPassword && (
+        <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+          <input type="checkbox" checked={clearPassword} onChange={(e) => setClearPassword(e.target.checked)} />
+          <span>清除独立密码（改用主机统一密码）</span>
+        </label>
+      )}
       <p className="hint">
         挂载点：{root ? `${root}/${shareName || '<共享名>'}` : `~/Shared/${shareName || '<共享名>'}`}
         {hostHasPassword && ' · 本机留空密码将使用该主机的统一密码'}

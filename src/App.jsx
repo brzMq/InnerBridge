@@ -1,12 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ShareManager from './components/ShareManager.jsx';
 import MountManager from './components/MountManager.jsx';
 import ChatPage from './components/ChatPage.jsx';
+import EasyTierPage from './components/EasyTierPage.jsx';
 import LogPage from './components/LogPage.jsx';
 import DeviceCenter from './components/DeviceCenter.jsx';
 import ServiceSettings from './components/ServiceSettings.jsx';
 import TransferPage from './components/TransferPage.jsx';
 import SyncPage from './components/SyncPage.jsx';
+import RemoteBrowserPage from './components/RemoteBrowserPage.jsx';
+import TaskCenter from './components/TaskCenter.jsx';
+import MessageCenter from './components/MessageCenter.jsx';
+import { visibleMessages, messageCounts } from './lib/message-presentation.js';
+import { useChat } from './lib/use-chat.js';
+import { useChatUploads } from './lib/use-chat-uploads.js';
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -43,12 +50,25 @@ const THEME_LABEL = {
 };
 
 export default function App() {
+  const [overlay, setOverlay] = useState(null);
   const [sys, setSys] = useState(null);
   const [tab, setTab] = useState('devices');
   const [theme, setTheme] = useState(() => localStorage.getItem(THEME_KEY) || 'auto');
-  const [peerAlert, setPeerAlert] = useState(null);
+  const [messages, setMessages] = useState({ revision: -1, items: [] });
+  const [messageError, setMessageError] = useState('');
+  const [pairingFocus, setPairingFocus] = useState('');
+  const [chatFocus, setChatFocus] = useState(null);
+  const [taskFocus, setTaskFocus] = useState('');
+  const [transferIntent, setTransferIntent] = useState(null);
+  const [mountTarget, setMountTarget] = useState(null);
+  const [deviceIntent, setDeviceIntent] = useState(null);
+  const [remoteBrowserIntent, setRemoteBrowserIntent] = useState(null);
+  const [returnTask, setReturnTask] = useState('');
+  const [syncFocus, setSyncFocus] = useState('');
   const [syncInvitation, setSyncInvitation] = useState(null);
   const contentRef = useRef(null);
+  const chat = useChat(sys?.platform, tab === 'chat');
+  const uploads = useChatUploads(chat);
 
   // 应用主题到 <html>
   useEffect(() => {
@@ -60,34 +80,51 @@ export default function App() {
 
   useEffect(() => {
     window.api.getSysInfo().then(setSys).catch(console.error);
+    let received = false;
+    const off = window.api.easytier.onChange(status => { received = true; setOverlay(status); });
+    window.api.easytier.status().then(status => { if (!received) setOverlay(status); }).catch(console.error);
+    return off;
   }, []);
 
   useEffect(() => { contentRef.current?.scrollTo({ top: 0 }); }, [tab]);
 
-  // 跨端重要事件提升到应用根层监听，确保用户停留在任意页签都能看到。
   useEffect(() => {
-    const offRevoked = window.api.pairing?.onRevoked?.(({ deviceName, deviceId }) => {
-      setPeerAlert({
-        kind: 'pairing',
-        title: '设备配对已解除',
-        message: `「${deviceName || deviceId}」已解除与本机的配对。如需继续传输、同步或远程操作，请重新配对。`,
-      });
+    let active = true;
+    const apply = (snapshot) => {
+      if (!active) return;
+      setMessages((current) => snapshot.revision >= current.revision ? snapshot : current);
+      setMessageError('');
+    };
+    const off = window.api.notifications.onChange(apply);
+    window.api.notifications.list().then(apply).catch(() => {
+      if (active) setMessageError('读取消息失败，请重新打开应用。');
     });
-    const offSync = window.api.sync?.onState?.((state) => {
-      if (state?.invitation) {
-        setSyncInvitation(state.invitation);
-        setTab('sync');
-        return;
-      }
-      if (!state?.notice) return;
-      setPeerAlert({
-        kind: 'sync',
-        title: '文件同步已由对端停止',
-        message: state.notice.message || `对端已停止同步任务「${state.notice.taskName || '未命名任务'}」。`,
-      });
-    });
-    return () => { offRevoked?.(); offSync?.(); };
+    return () => { active = false; off(); };
   }, []);
+
+  const viewTask = useCallback((id) => {
+    setTaskFocus(id);
+    setTab('tasks');
+  }, []);
+
+  const openChat = useCallback(() => {
+    setChatFocus(chat.unread[0] || null);
+    setTab('chat');
+  }, [chat.unread]);
+  const openNotification = useCallback(async (id) => {
+    if (id === 'chat:unread') return openChat();
+    const result = await window.api.notifications.open(id);
+    if (!result.ok) throw new Error(result.error);
+    if (result.page === 'tasks') return viewTask(result.taskId || '');
+    if (result.page === 'devices') setPairingFocus(result.pairingId || '');
+    if (result.offerId) setTransferIntent({ offerId: result.offerId });
+    if (result.invitation) { setDeviceIntent(null); setSyncInvitation(result.invitation); }
+    setTab(result.page);
+  }, [openChat, viewTask]);
+
+  useEffect(() => window.api.notifications.onActivate((id) => {
+    openNotification(id).catch(() => setTab('messages'));
+  }), [openNotification]);
 
   if (!sys) {
     return (
@@ -98,7 +135,38 @@ export default function App() {
     );
   }
 
+  const navigateTask = (page, task, diagnosticTaskId) => {
+    setReturnTask(diagnosticTaskId || '');
+    if (page === 'transfer') setTransferIntent(task ? (task.type === '接收' ? { offerId: task.transferId } : { sendId: task.transferId }) : null);
+    if (page === 'sync') setSyncFocus(task?.taskId || '');
+    if (page === 'chat') return openChat();
+    setTab(page);
+  };
+
+  const deviceAction = (page, device) => {
+    setSyncFocus('');
+    setDeviceIntent(page === 'sync' ? device : null);
+    if (page === 'remoteFs') setRemoteBrowserIntent(device || null);
+    if (page === 'main') {
+      setMountTarget(device ? { host: device.network?.preferredAddress, port: device.services?.chat?.port } : null);
+    }
+    if (page === 'transfer') setTransferIntent({ device });
+    setTab(page);
+  };
   const isWin = sys.platform === 'win32';
+  const chatUnread = chat.unread.length;
+  const inbox = visibleMessages(chatUnread
+    ? [...messages.items, {
+        id: 'chat:unread', type: 'chat.unread', title: '局域网群聊',
+        message: `${chatUnread} 条新消息`, status: 'info', readAt: null,
+        createdAt: chat.unread.at(-1).ts,
+      }]
+    : messages.items);
+  const { pending: pendingMessages, unread: unreadMessages, attention: attentionMessages } = messageCounts(inbox);
+  const readAll = async () => {
+    await window.api.notifications.readAll();
+    chat.markRead();
+  };
 
   return (
     <ErrorBoundary>
@@ -125,6 +193,13 @@ export default function App() {
             </span>
           </div>
         )}
+        <button className={`btn message-entry ${attentionMessages ? 'has-attention' : ''}`} onClick={() => setTab('messages')}
+          title={`${attentionMessages} 条需关注消息（未读或待处理，同一条只计一次）`} aria-label={`消息中心，${pendingMessages} 条待处理，${unreadMessages} 条未读`} aria-current={tab === 'messages' ? 'page' : undefined}>
+          <svg className="message-bell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
+          <span>消息中心</span>
+          {attentionMessages > 0 && <span className="message-count">{attentionMessages > 99 ? '99+' : attentionMessages}</span>}
+          {pendingMessages > 0 && <span className="message-pending">{pendingMessages} 待处理</span>}
+        </button>
         <button
           className="theme-btn"
           title={`主题：${THEME_LABEL[theme]}（点击切换）`}
@@ -137,61 +212,60 @@ export default function App() {
 
       {isWin && !sys.isAdmin && (
         <div className="permission-warning" role="alert">
-          当前以普通权限运行，创建/修复 SMB 共享、ACL 等功能会受限。请退出程序后右键选择“以管理员身份运行”。
+          当前为普通权限，可拖拽发送附件。管理 SMB 共享或启用 TUN 时，请退出后以管理员身份运行。
         </div>
       )}
 
-      <nav className="tabs">
-        <button className={tab === 'devices' ? 'on' : ''} onClick={() => setTab('devices')}>设备中心</button>
-        <button
-          className={tab === 'main' ? 'on' : ''}
-          onClick={() => setTab('main')}
-        >
-          {isWin ? '共享文件夹' : '聚合挂载'}
-        </button>
-        <button className={tab === 'chat' ? 'on' : ''} onClick={() => setTab('chat')}>
-          群聊
-        </button>
-        <button className={tab === 'transfer' ? 'on' : ''} onClick={() => setTab('transfer')}>P2P传输</button>
-        <button className={tab === 'sync' ? 'on' : ''} onClick={() => setTab('sync')}>文件同步</button>
-        <button className={tab === 'log' ? 'on' : ''} onClick={() => setTab('log')}>
-          运行日志
-        </button>
-        <button className={tab === 'settings' ? 'on' : ''} onClick={() => setTab('settings')}>服务设置</button>
+      <div className="app-workspace">
+      <nav className="app-sidebar" aria-label="应用导航">
+        <div className="app-sidebar-group">
+          <div className="app-sidebar-label">设备与网络</div>
+          <button aria-current={tab === 'devices' ? 'page' : undefined} onClick={() => setTab('devices')}>设备中心</button>
+          <button aria-current={tab === 'easytier' ? 'page' : undefined} onClick={() => setTab('easytier')}>异地连接</button>
+        </div>
+        <div className="app-sidebar-group">
+          <div className="app-sidebar-label">文件与协作</div>
+          <button aria-current={tab === 'chat' ? 'page' : undefined} onClick={openChat}>群聊{chatUnread ? ` · ${chatUnread}` : ''}</button>
+          <button aria-current={tab === 'transfer' ? 'page' : undefined} onClick={() => setTab('transfer')}>P2P 传输</button>
+          <button aria-current={tab === 'sync' ? 'page' : undefined} onClick={() => { setSyncFocus(''); setTab('sync'); }}>文件同步</button>
+          <button aria-current={tab === 'remoteFs' ? 'page' : undefined} onClick={() => setTab('remoteFs')}>远程文件</button>
+          <button aria-current={tab === 'main' ? 'page' : undefined} onClick={() => setTab('main')}>{isWin ? '共享文件夹' : '聚合挂载'}</button>
+        </div>
+        <div className="app-sidebar-group">
+          <div className="app-sidebar-label">监控与设置</div>
+          <button aria-current={tab === 'tasks' ? 'page' : undefined} onClick={() => viewTask('')}>任务中心</button>
+          <button aria-current={tab === 'settings' ? 'page' : undefined} onClick={() => { setReturnTask(''); setTab('settings'); }}>服务设置</button>
+          <button aria-current={tab === 'log' ? 'page' : undefined} onClick={() => { setReturnTask(''); setTab('log'); }}>运行日志</button>
+        </div>
       </nav>
 
       <main className="content" ref={contentRef}>
-        {tab === 'devices'
-          ? <DeviceCenter />
+        {returnTask && ['settings', 'log', 'devices', 'sync'].includes(tab) && <div className="app-return"><button className="btn small" onClick={() => { viewTask(returnTask); setReturnTask(''); }}>返回任务</button></div>}
+        {tab === 'messages'
+          ? <MessageCenter items={inbox} error={messageError} onReadAll={readAll} onRead={(id) => id === 'chat:unread' ? chat.markRead() : window.api.notifications.read(id)} onOpen={openNotification} />
+          : tab === 'tasks'
+          ? <TaskCenter onNavigate={navigateTask} focusId={taskFocus} uploads={uploads} />
+          : tab === 'devices'
+          ? <DeviceCenter overlay={overlay} onAction={deviceAction} sys={sys} pairingFocus={pairingFocus} />
+          : tab === 'easytier'
+          ? <EasyTierPage onDevices={() => setTab('devices')} />
           : tab === 'main'
           ? isWin
             ? <ShareManager sys={sys} />
-            : <MountManager sys={sys} />
+            : <MountManager overlay={overlay} sys={sys} initialHost={mountTarget?.host} initialPort={mountTarget?.port} />
           : tab === 'chat'
-            ? <ChatPage isWin={isWin} />
+            ? <ChatPage isAdmin={sys.isAdmin} key={chat.serverUrl} isWin={isWin} chat={chat} focusMessage={chatFocus} onNotificationSettings={() => setTab('settings')} uploads={uploads} onViewTasks={() => viewTask(uploads.jobs[0]?.id || '')} onTransfer={(file) => { setTransferIntent({ file }); setTab('transfer'); }} />
             : tab === 'settings'
-              ? <ServiceSettings />
+              ? <ServiceSettings sys={sys} overlay={overlay} />
               : tab === 'transfer'
-                ? <TransferPage />
+                ? <TransferPage onViewTask={viewTask} intent={transferIntent} onIntentHandled={() => setTransferIntent(null)} />
                 : tab === 'sync'
-                ? <SyncPage invitation={syncInvitation} onInvitationHandled={() => setSyncInvitation(null)} />
+                ? <SyncPage focusId={syncFocus} initialDevice={deviceIntent} onDeviceHandled={() => setDeviceIntent(null)} invitation={syncInvitation} onInvitationHandled={() => setSyncInvitation(null)} />
+                : tab === 'remoteFs'
+                ? <RemoteBrowserPage initialDevice={remoteBrowserIntent} onDeviceHandled={() => setRemoteBrowserIntent(null)} />
               : <LogPage />}
       </main>
-
-      {peerAlert && (
-        <div className="modal-mask app-alert-mask" role="presentation">
-          <div className="modal app-alert" role="alertdialog" aria-modal="true" aria-labelledby="peer-alert-title">
-            <span className={`app-alert-icon ${peerAlert.kind}`} aria-hidden="true">
-              {peerAlert.kind === 'pairing' ? '!' : '↕'}
-            </span>
-            <div className="app-alert-copy">
-              <h3 id="peer-alert-title">{peerAlert.title}</h3>
-              <p>{peerAlert.message}</p>
-            </div>
-            <button className="btn primary" autoFocus onClick={() => setPeerAlert(null)}>我知道了</button>
-          </div>
-        </div>
-      )}
+      </div>
     </div>
     </ErrorBoundary>
   );
